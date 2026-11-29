@@ -77,7 +77,12 @@ internal abstract class LibSocialParser(
 	)
 
 	final override fun intercept(chain: Interceptor.Chain): Response {
-		val token = runBlocking { getAuthData() }?.optJSONObject("token")?.getStringOrNull("access_token")
+		// Auth data comes from the WebView storage and may be unavailable (no WebView, a JS failure):
+		// an anonymous request is still valid
+		val token = runCatching { runBlocking { getAuthData() } }
+			.getOrNull()
+			?.optJSONObject("token")
+			?.getStringOrNull("access_token")
 		val requestBuilder = chain.request().newBuilder()
 		if (!token.isNullOrEmpty()) {
 			requestBuilder.header("Authorization", "Bearer $token")
@@ -202,7 +207,7 @@ internal abstract class LibSocialParser(
 				val id = it.getIntOrDefault("id", -1)
 				if (id >= 4) ContentRating.SUGGESTIVE else sourceContentRating
 			} ?: manga.contentRating,
-			description = json.getString("summary").nl2br(),
+			description = parseSummary(json.opt("summary")),
 			chapters = chapters,
 		)
 	}
@@ -405,6 +410,33 @@ internal abstract class LibSocialParser(
 			result.add(getInt(i))
 		}
 		return result
+	}
+
+	/**
+	 * The summary is either a plain string or a ProseMirror document
+	 * like `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"..."}]}]}`,
+	 * which the site began to return instead of the text. The text of its paragraphs
+	 * is taken, one line per paragraph.
+	 */
+	private fun parseSummary(raw: Any?): String? = when (raw) {
+		null, JSONObject.NULL -> null
+		is String -> raw.nullIfEmpty()
+		is JSONObject -> raw.optJSONArray("content")
+			?.let { doc -> (0 until doc.length()).mapNotNull { i -> paragraphText(doc.optJSONObject(i)) } }
+			?.filter { it.isNotEmpty() }
+			?.joinToString("\n")
+			?.nullIfEmpty()
+		else -> null
+	}
+
+	private fun paragraphText(paragraph: JSONObject?): String? {
+		val content = paragraph?.optJSONArray("content") ?: return null
+		return buildString {
+			for (i in 0 until content.length()) {
+				val node = content.optJSONObject(i) ?: continue
+				append(node.optString("text"))
+			}
+		}.nullIfEmpty()
 	}
 
 	private fun MangaTag.typeKey() = when (key.firstOrNull()) {
