@@ -58,6 +58,7 @@ internal abstract class PizzaReaderParser(
 	@JvmField
 	protected val finished: Set<String> = hashSetOf(
 		"terminé",
+		"finished",
 		"concluso",
 		"completato",
 	)
@@ -71,6 +72,7 @@ internal abstract class PizzaReaderParser(
 	@JvmField
 	protected val abandoned: Set<String> = hashSetOf(
 		"droppato",
+		"cancelled",
 	)
 
 
@@ -126,7 +128,7 @@ internal abstract class PizzaReaderParser(
 					}
 
 					if (filter.states.isNotEmpty()) {
-						val a = j.getString("status")
+						val a = j.getStringOrNull("status").orEmpty()
 						foundState = false
 						filter.states.oneOrThrowIfMany()?.let {
 							if (a.lowercase().contains(
@@ -175,12 +177,12 @@ internal abstract class PizzaReaderParser(
 	}
 
 	private fun addManga(href: String, j: JSONObject): Manga {
-		val isNsfwSource = when (j.getString("adult").toInt()) {
+		val isNsfwSource = when (j.getInt("adult")) {
 			0 -> false
 			1 -> true
 			else -> true
 		}
-		val author = j.getString("author")
+		val author = j.getStringOrNull("author")
 		return Manga(
 			id = generateUid(href),
 			url = href,
@@ -188,16 +190,12 @@ internal abstract class PizzaReaderParser(
 			coverUrl = j.getString("thumbnail"),
 			title = j.getString("title"),
 			description = j.getString("description"),
-			altTitles = j.getJSONArray("alt_titles").toString()
-				.replace("[\"", "")
-				.replace("\"]", "")
-				.split("\",\"")
-				.toSet(),
-			rating = j.getString("rating").toFloatOrNull()?.div(10f)
+			altTitles = j.getJSONArray("alt_titles").asTypedList<String>().toSet(),
+			rating = j.getStringOrNull("rating")?.toFloatOrNull()?.div(10f)
 				?: RATING_UNKNOWN,
 			tags = emptySet(),
 			authors = setOfNotNull(author),
-			state = when (j.getString("status").lowercase()) {
+			state = when (j.getStringOrNull("status")?.lowercase().orEmpty()) {
 				in ongoing -> MangaState.ONGOING
 				in finished -> MangaState.FINISHED
 				in paused -> MangaState.PAUSED
@@ -244,9 +242,10 @@ internal abstract class PizzaReaderParser(
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val fullUrl = chapter.url.toAbsoluteUrl(domain)
-		val jsonPages = webClient.httpGet(fullUrl).parseJson().getJSONObject("chapter").getJSONArray("pages").toString()
-		val pages = jsonPages.replace("[", "").replace("]", "")
-			.replace("\\", "").split("\",\"").drop(1)
+		val pages = webClient.httpGet(fullUrl).parseJson()
+			.getJSONObject("chapter")
+			.getJSONArray("pages")
+			.asTypedList<String>()
 		return pages.map { url ->
 			MangaPage(
 				id = generateUid(url),
