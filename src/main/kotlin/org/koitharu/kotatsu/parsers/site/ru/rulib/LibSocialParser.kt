@@ -9,16 +9,19 @@ import okhttp3.Interceptor
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.HttpStatusException
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaParserAuthProvider
 import org.koitharu.kotatsu.parsers.config.ConfigKey
 import org.koitharu.kotatsu.parsers.core.PagedMangaParser
 import org.koitharu.kotatsu.parsers.exception.AuthRequiredException
+import org.koitharu.kotatsu.parsers.exception.ContentUnavailableException
 import org.koitharu.kotatsu.parsers.model.*
 import org.koitharu.kotatsu.parsers.network.UserAgents
 import org.koitharu.kotatsu.parsers.util.*
 import org.koitharu.kotatsu.parsers.util.json.*
 import org.koitharu.kotatsu.parsers.util.suspendlazy.suspendLazy
+import java.net.HttpURLConnection
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -112,6 +115,20 @@ internal abstract class LibSocialParser(
 		defaultValue = null,
 	)
 
+	/**
+	 * The API answers 403 to every request from an IP outside Russia (DDoS-Guard), whatever the
+	 * request is like. Turn that specific status into a message a reader can act on instead of the
+	 * bare "Access denied (403)" the app would show otherwise.
+	 */
+	private suspend fun Response.parseJsonChecked(): JSONObject = try {
+		parseJson()
+	} catch (e: HttpStatusException) {
+		if (e.statusCode == HttpURLConnection.HTTP_FORBIDDEN) {
+			throw ContentUnavailableException("This source is unavailable from outside Russia (403).")
+		}
+		throw e
+	}
+
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
 		val urlBuilder = HttpUrl.Builder()
 			.scheme(SCHEME_HTTPS)
@@ -162,7 +179,7 @@ internal abstract class LibSocialParser(
 				else -> null
 			},
 		)
-		val json = webClient.httpGet(urlBuilder.build()).parseJson()
+		val json = webClient.httpGet(urlBuilder.build()).parseJsonChecked()
 		val data = json.getJSONArray("data")
 		return data.mapJSON(::parseManga)
 	}
@@ -181,7 +198,7 @@ internal abstract class LibSocialParser(
 			.addQueryParameter("fields[]", "authors")
 			.addQueryParameter("fields[]", "close_view")
 			.build()
-		val json = webClient.httpGet(url).parseJson().getJSONObject("data")
+		val json = webClient.httpGet(url).parseJsonChecked().getJSONObject("data")
 		val genres = json.getJSONArray("genres").mapJSON { jo ->
 			MangaTag(title = jo.getString("name"), key = "g" + jo.getInt("id"), source = source)
 		}
@@ -216,7 +233,7 @@ internal abstract class LibSocialParser(
 		val pages = async {
 			webClient.httpGet(
 				concatUrl("https://$apiHost/api/manga/", chapter.url),
-			).parseJson().getJSONObject("data")
+			).parseJsonChecked().getJSONObject("data")
 		}
 		val servers = imageServers.get()
 		val json = pages.await()
@@ -248,7 +265,7 @@ internal abstract class LibSocialParser(
 				.addPathSegment(seed.url)
 				.addPathSegment("similar")
 				.build(),
-		).parseJson().getJSONArray("data")
+		).parseJsonChecked().getJSONArray("data")
 		return json.mapJSON { jo ->
 			parseManga(jo.getJSONObject("media"))
 		}
@@ -304,7 +321,7 @@ internal abstract class LibSocialParser(
 			.addPathSegment(manga.url)
 			.addPathSegment("chapters")
 			.build()
-		val json = webClient.httpGet(url).parseJson().getJSONArray("data")
+		val json = webClient.httpGet(url).parseJsonChecked().getJSONArray("data")
 		val builder = ChaptersListBuilder(json.length())
 		val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
 		val useBranching = config[splitTranslationsKey]
@@ -358,7 +375,7 @@ internal abstract class LibSocialParser(
 				.scheme(SCHEME_HTTPS)
 				.host(apiHost)
 				.addPathSegment("api").addPathSegment(type).build(),
-		).parseJson().getJSONArray("data")
+		).parseJsonChecked().getJSONArray("data")
 		val prefix = type.first().toString()
 		return data.mapJSONNotNull { jo ->
 			val sites = jo.getJSONArray("site_ids").toIntSet()
@@ -382,7 +399,7 @@ internal abstract class LibSocialParser(
 				.addPathSegment("constants")
 				.addQueryParameter("fields[]", "imageServers")
 				.build(),
-		).parseJson().getJSONObject("data").getJSONArray("imageServers")
+		).parseJsonChecked().getJSONObject("data").getJSONArray("imageServers")
 		val result = MutableScatterMap<String, String>()
 		for (i in 0 until json.length()) {
 			val jo = json.getJSONObject(i)
