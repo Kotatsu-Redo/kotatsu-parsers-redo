@@ -1,6 +1,7 @@
 package org.koitharu.kotatsu.parsers.site.pizzareader
 
 import kotlinx.coroutines.coroutineScope
+import okhttp3.HttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
@@ -38,9 +39,38 @@ internal abstract class PizzaReaderParser(
 		)
 
 	override suspend fun getFilterOptions() = MangaListFilterOptions(
+		availableTags = fetchTags(),
 		availableStates = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED, MangaState.PAUSED, MangaState.ABANDONED),
 		availableContentRating = EnumSet.of(ContentRating.SAFE, ContentRating.ADULT),
 	)
+
+	private suspend fun fetchTags(): Set<MangaTag> {
+		val comics = webClient.httpGet("https://$domain/api/comics").parseJson().getJSONArray("comics")
+		// The site may spell one genre several ways ("Action", "action"): keep a single tag per slug
+		val tags = LinkedHashMap<String, MangaTag>()
+		for (i in 0 until comics.length()) {
+			val genres = comics.getJSONObject(i).getJSONArray("genres")
+			for (k in 0 until genres.length()) {
+				val genre = genres.getJSONObject(k)
+				tags.getOrPut(genre.getString("slug")) { parseTag(genre) }
+			}
+		}
+		return tags.values.toSet()
+	}
+
+	private fun parseTag(json: JSONObject) = MangaTag(
+		key = json.getString("slug"),
+		title = json.getString("name").replaceFirstChar { it.uppercaseChar() },
+		source = source,
+	)
+
+	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+		if (link.pathSegments.firstOrNull() != "comics") {
+			return null
+		}
+		val url = "/api" + link.encodedPath
+		return resolver.resolveManga(this, url = url, id = generateUid(url))
+	}
 
 	@JvmField
 	protected val ongoing: Set<String> = hashSetOf(
@@ -186,7 +216,7 @@ internal abstract class PizzaReaderParser(
 		return Manga(
 			id = generateUid(href),
 			url = href,
-			publicUrl = href.toAbsoluteUrl(domain),
+			publicUrl = j.getString("url").toAbsoluteUrl(domain),
 			coverUrl = j.getString("thumbnail"),
 			title = j.getString("title"),
 			description = j.getString("description"),
@@ -214,13 +244,8 @@ internal abstract class PizzaReaderParser(
 		val chapters = JSONArray(json.getJSONArray("chapters").asTypedList<JSONObject>().reversed())
 
 		manga.copy(
-			tags = json.getJSONArray("genres").mapJSONToSet {
-				MangaTag(
-					key = it.getString("slug"),
-					title = it.getString("name"),
-					source = source,
-				)
-			},
+			title = json.getString("title"),
+			tags = json.getJSONArray("genres").mapJSONToSet { parseTag(it) },
 			chapters = chapters.mapJSONIndexed { i, j ->
 				val url = "/api" + j.getString("url").toRelativeUrl(domain)
 				val name = j.getString("full_title")
