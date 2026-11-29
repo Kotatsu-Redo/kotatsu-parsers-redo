@@ -15,7 +15,7 @@ internal class MangaLibParser(
 	context = context,
 	source = MangaParserSource.MANGALIB,
 	siteId = 1,
-	siteDomains = arrayOf("mangalib.org", "mangalib.me"),
+	siteDomains = arrayOf("mangalib.me", "mangalib.org"),
 ) {
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> = try {
