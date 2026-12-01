@@ -666,7 +666,7 @@ internal abstract class GroupleParser(
             val url = page.getString(2)
             val fullSrc = if ("$primaryServer|$serversStr|$url".contains("one-way.work")) {
                 // domain that does not need a token
-                "$primaryServer|$serversStr|$url".substringBefore("?")
+                "$primaryServer|$serversStr|${url}".substringBefore("?")
             } else {
                 "$primaryServer|$serversStr|$url"
             }
@@ -694,7 +694,7 @@ internal abstract class GroupleParser(
             val url = page.getString(2)
             val fullSrc = if ("$primaryServer|$serversStr|$url".contains("one-way.work")) {
                 // domain that does not need a token
-                "$primaryServer|$serversStr|$url".substringBefore("?")
+                "$primaryServer|$serversStr|${url}".substringBefore("?")
             } else {
                 "$primaryServer|$serversStr|$url"
             }
