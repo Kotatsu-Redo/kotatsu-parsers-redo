@@ -170,7 +170,7 @@ internal abstract class GroupleParser(
             ?.attr("data-production-status")
         val newRating = detailsRoot?.selectFirst(".cr-hero-rating__item--main .cr-hero-rating__value")
             ?.textOrNull()?.toFloatOrNull()?.div(10f)
-        val newDescription = detailsRoot?.selectFirst(".cr-description__content")?.html()
+        val newDescription = detailsRoot?.selectFirst(".cr-description__content, [itemprop='description']:not(meta):not(.comments-item__content)")?.html()
         val newAuthors = detailsRoot?.select(".cr-main-person-item")?.mapNotNullToSet { item ->
             item.selectFirst(".cr-main-person-item__name")?.textOrNull()
         }.orEmpty()
@@ -666,7 +666,7 @@ internal abstract class GroupleParser(
             val url = page.getString(2)
             val fullSrc = if ("$primaryServer|$serversStr|$url".contains("one-way.work")) {
                 // domain that does not need a token
-                "$primaryServer|$serversStr|${url}".substringBefore("?")
+                "$primaryServer|$serversStr|$url".substringBefore("?")
             } else {
                 "$primaryServer|$serversStr|$url"
             }
@@ -694,7 +694,7 @@ internal abstract class GroupleParser(
             val url = page.getString(2)
             val fullSrc = if ("$primaryServer|$serversStr|$url".contains("one-way.work")) {
                 // domain that does not need a token
-                "$primaryServer|$serversStr|${url}".substringBefore("?")
+                "$primaryServer|$serversStr|$url".substringBefore("?")
             } else {
                 "$primaryServer|$serversStr|$url"
             }
