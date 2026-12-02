@@ -20,18 +20,22 @@ import org.koitharu.kotatsu.parsers.model.MangaState
 import org.koitharu.kotatsu.parsers.model.MangaTag
 import org.koitharu.kotatsu.parsers.model.RATING_UNKNOWN
 import org.koitharu.kotatsu.parsers.model.SortOrder
+import org.koitharu.kotatsu.parsers.network.UserAgents
+import org.koitharu.kotatsu.parsers.util.attrAsAbsoluteUrlOrNull
 import org.koitharu.kotatsu.parsers.util.attrAsRelativeUrl
 import org.koitharu.kotatsu.parsers.util.generateUid
 import org.koitharu.kotatsu.parsers.util.mapToSet
 import org.koitharu.kotatsu.parsers.util.oneOrThrowIfMany
 import org.koitharu.kotatsu.parsers.util.parseHtml
-import org.koitharu.kotatsu.parsers.util.splitByWhitespace
+import org.koitharu.kotatsu.parsers.util.runCatchingCancellable
+import org.koitharu.kotatsu.parsers.util.src
+import org.koitharu.kotatsu.parsers.util.textOrNull
 import org.koitharu.kotatsu.parsers.util.toAbsoluteUrl
+import org.koitharu.kotatsu.parsers.util.toTitleCase
+import org.koitharu.kotatsu.parsers.util.urlBuilder
 import java.text.SimpleDateFormat
 import java.util.EnumSet
 import java.util.Locale
-import java.util.regex.Pattern
-import kotlin.collections.joinToString
 
 @MangaSourceParser("MYREADINGMANGA", "MyReadingManga", type = ContentType.HENTAI)
 internal class MyReadingManga(context: MangaLoaderContext) :
@@ -39,10 +43,9 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 
 	override val configKeyDomain = ConfigKey.Domain("myreadingmanga.info")
 
-    override fun getRequestHeaders(): Headers = Headers.Builder()
-        .add("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36")
-        .add("X-Requested-With", randomString((1..20).random()))
-        .build()
+	override fun getRequestHeaders(): Headers = Headers.Builder()
+		.add("User-Agent", UserAgents.CHROME_MOBILE)
+		.build()
 
 	override val filterCapabilities: MangaListFilterCapabilities
 		get() = MangaListFilterCapabilities(
@@ -108,10 +111,9 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 
 	private fun getLanguageSlug(locale: Locale?): String? {
 		return when {
-            locale?.language == "en" -> "english"
-            locale?.language == "ja" -> "japanese"
-			locale?.language == "fr" -> "french"
+			locale?.language == "en" -> "english"
 			locale?.language == "ja" -> "jp"
+			locale?.language == "fr" -> "french"
 			locale?.language == "zh" && locale.country == "TW" -> "traditional-chinese"
 			locale?.language == "zh" && locale.country == "HK" -> "cantonese"
 			locale?.language == "zh" -> "chinese"
@@ -124,14 +126,14 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 			locale?.language == "tr" -> "turkish"
 			locale?.language == "vi" -> "vietnamese"
 			locale?.language == "ar" -> "arabic"
-			locale?.language == "id" -> "bahasa"
+			locale?.language == "id" || locale?.language == "in" -> "bahasa"
 			locale?.language == "th" -> "thai"
 			locale?.language == "pl" -> "polish"
 			locale?.language == "sv" -> "swedish"
 			locale?.language == "nl" -> "flemish-dutch"
 			locale?.language == "hu" -> "hungarian"
 			locale?.language == "hi" -> "hindi"
-			locale?.language == "he" -> "hebrew"
+			locale?.language == "he" || locale?.language == "iw" -> "hebrew"
 			locale?.language == "el" -> "greek"
 			locale?.language == "fi" -> "finnish"
 			locale?.language == "fil" -> "filipino"
@@ -142,83 +144,92 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 			locale?.language == "fa" -> "persian"
 			locale?.language == "sk" -> "slovak"
 			locale?.language == "ro" -> "romanian"
-			locale?.language == "no" -> "norwegian-bokmal"
+			locale?.language == "no" || locale?.language == "nb" -> "norwegian-bokmal"
 			locale?.language == "ms" -> "malay"
 			locale?.language == "lt" -> "lithuanian"
-			else -> null //all
+			else -> null // all
 		}
 	}
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-		val url = buildString {
-			append("https://")
-			append(domain)
+		val url = urlBuilder().apply {
+			if (page > 1) {
+				addPathSegment("page")
+				addPathSegment(page.toString())
+			}
 
-            if (page > 1) {
-                append("/page/")
-                append(page)
-            }
+			addQueryParameter(
+				"ep_sort",
+				when (order) {
+					SortOrder.NEWEST -> "date"
+					SortOrder.NEWEST_ASC -> "date_asc"
+					SortOrder.RELEVANCE -> "relevance"
+					else -> "date"
+				},
+			)
+			addQueryParameter("s", filter.query.orEmpty())
 
-            // order
-            append("/?ep_sort=")
-            when (order) {
-                SortOrder.NEWEST -> append("date")
-                SortOrder.NEWEST_ASC -> append("date_asc")
-                else -> append("")
-            }
+			getLanguageSlug(filter.locale)?.let { langSlug ->
+				addQueryParameter("ep_filter_lang", langSlug)
+			}
 
+			filter.states.oneOrThrowIfMany()?.let { state ->
+				val statusParam = when (state) {
+					MangaState.ONGOING -> "ongoing"
+					MangaState.FINISHED -> "completed"
+					MangaState.PAUSED -> "hiatus"
+					MangaState.ABANDONED -> "dropped"
+					else -> null
+				}
+				if (statusParam != null) {
+					addQueryParameter("ep_filter_status", statusParam)
+				}
+			}
 
-            // fix order
-            append("&s=")
-            if (!filter.query.isNullOrEmpty()) {
-                append(filter.query.splitByWhitespace().joinToString(separator = "+"))
-            }
-
-            val langSlug = getLanguageSlug(filter.locale)
-            if (langSlug != null) {
-                append("&ep_filter_lang=")
-                append(langSlug)
-            }
-
-            if (filter.states.isNotEmpty()) {
-                append("&ep_filter_status=")
-                filter.states.oneOrThrowIfMany()?.let {
-                    append(
-                        when (it) {
-                            MangaState.ONGOING -> "ongoing"
-                            MangaState.FINISHED -> "completed"
-                            MangaState.PAUSED -> "hiatus"
-                            MangaState.ABANDONED -> "dropped"
-                            else -> ""
-                        }
-                    )
-                }
-            }
-
-            if (filter.tags.isNotEmpty()) {
-                append("&ep_filter_genre=")
-                append(filter.tags.joinToString(",") { it.key })
-            }
-		}
+			if (filter.tags.isNotEmpty()) {
+				val genres = mutableListOf<String>()
+				val categories = mutableListOf<String>()
+				val postTags = mutableListOf<String>()
+				for (tag in filter.tags) {
+					when {
+						tag.key.startsWith(TAG_PREFIX_CATEGORY) -> categories.add(tag.key.removePrefix(TAG_PREFIX_CATEGORY))
+						tag.key.startsWith(TAG_PREFIX_POST_TAG) -> postTags.add(tag.key.removePrefix(TAG_PREFIX_POST_TAG))
+						else -> genres.add(tag.key.removePrefix(TAG_PREFIX_GENRE))
+					}
+				}
+				if (genres.isNotEmpty()) {
+					addQueryParameter("ep_filter_genre", genres.joinToString(","))
+				}
+				if (categories.isNotEmpty()) {
+					addQueryParameter("ep_filter_category", categories.joinToString(","))
+				}
+				if (postTags.isNotEmpty()) {
+					addQueryParameter("ep_filter_post_tag", postTags.joinToString(","))
+				}
+			}
+		}.build()
 
 		val doc = webClient.httpGet(url).parseHtml()
 		return parseMangaList(doc)
 	}
 
 	private fun parseMangaList(doc: Document): List<Manga> {
-		return doc.select("div.content-archive article.post:not(.category-video)").mapNotNull { element ->
-			val titleElement = element.selectFirst("h2.entry-title a") ?: return@mapNotNull null
+		return doc.select("article:not(.category-video)").mapNotNull { element ->
+			val titleElement = element.selectFirst("h2.entry-title a")
+				?: element.selectFirst("a[rel]")
+				?: return@mapNotNull null
 			val thumbnailElement = element.selectFirst("a.entry-image-link img")
+			val relativeUrl = titleElement.attrAsRelativeUrl("href")
 
 			Manga(
-				id = generateUid(titleElement.attr("href")),
-				title = titleElement.text().replace(titleRegex.toRegex(), "").substringBeforeLast("(").trim(),
+				id = generateUid(relativeUrl),
+				title = cleanTitle(titleElement.text()),
 				altTitles = emptySet(),
-				url = titleElement.attrAsRelativeUrl("href"),
-				publicUrl = titleElement.absUrl("href"),
+				url = relativeUrl,
+				publicUrl = relativeUrl.toAbsoluteUrl(domain),
 				rating = RATING_UNKNOWN,
 				contentRating = ContentRating.ADULT,
-				coverUrl = findImageSrc(thumbnailElement),
+				coverUrl = removeThumbnailResize(findImageSrc(thumbnailElement)),
 				tags = emptySet(),
 				state = null,
 				authors = emptySet(),
@@ -229,7 +240,8 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 
 	override suspend fun getDetails(manga: Manga): Manga {
 		val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
-		val title = doc.selectFirst("h1.entry-title")?.text() ?: manga.title
+		val rawTitle = doc.selectFirst("h1.entry-title, h1")?.textOrNull()
+		val title = rawTitle ?: manga.title
 
 		val altTitles = mutableSetOf<String>()
 		val altTitleElement = doc.selectFirst("p.alt-title-class")
@@ -238,68 +250,103 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 			while (nextElement != null && nextElement.tagName() == "p" &&
 				!nextElement.hasClass("info-class") && !nextElement.hasClass("chapter-class")
 			) {
-				val altTitle = nextElement.text().trim()
-				if (altTitle.isNotEmpty()) {
+				val altTitle = nextElement.textOrNull()
+				if (altTitle != null) {
 					altTitles.add(altTitle)
 				}
 				nextElement = nextElement.nextElementSibling()
 			}
 		}
 
-		var description = ""
+		val descParts = mutableListOf<String>()
+		val scanlatedBy = doc.selectFirst(".entry-terms:has(a[href*=group])")
+			?.select("a[href*=group]")
+			?.mapNotNull { it.textOrNull() }
+			?.takeIf { it.isNotEmpty() }
+			?.joinToString(prefix = "Scanlated by: ")
+		if (scanlatedBy != null) {
+			descParts.add(scanlatedBy)
+		}
+
 		val descriptionElement = doc.selectFirst("p.info-class")
 		if (descriptionElement != null) {
 			var nextElement = descriptionElement.nextElementSibling()
-			val descParts = mutableListOf<String>()
 			while (nextElement != null && nextElement.tagName() == "p" &&
 				!nextElement.hasClass("chapter-class") && !nextElement.hasClass("alt-title-class")
 			) {
-				val text = nextElement.text()
-				if (text.isNotEmpty()) {
-					descParts.add(text)
-				}
+				nextElement.textOrNull()?.let(descParts::add)
 				nextElement = nextElement.nextElementSibling()
 			}
-			description = descParts.joinToString("\n\n")
 		}
 
-		if (description.isEmpty()) {
-			description = doc.select("div.entry-content p strong")
-				.joinToString("\n") { it.text() }
-				.trim()
-				.ifEmpty { title }
+		if (descParts.isEmpty() || (descParts.size == 1 && scanlatedBy != null)) {
+			val extendedDescription = doc.select(".entry-content p:not(p:containsOwn(|)):not(.chapter-class + p)")
+				.mapNotNull { it.textOrNull() }
+				.joinToString("\n")
+				.ifEmpty {
+					doc.select("div.entry-content p strong")
+						.mapNotNull { it.textOrNull() }
+						.joinToString("\n")
+				}
+			if (extendedDescription.isNotEmpty()) {
+				descParts.add(extendedDescription)
+			}
 		}
 
-		val authorFromTitle = title.substringAfter("[").substringBefore("]").trim()
+		val description = descParts.joinToString("\n\n").ifEmpty { title }
+
+		val authorFromTitle = title.substringAfter("[", "").substringBefore("]").trim()
 		val authorFromTag = doc.select("span.entry-tags a[href*='/tag/']")
 			.firstOrNull { it.text().contains("(") && it.text().contains(")") }
-			?.text()?.trim()
+			?.textOrNull()
 		val author = authorFromTag ?: authorFromTitle
 
-		val genres = mutableSetOf<MangaTag>()
-
-		doc.select("span.entry-terms:has(span:contains(Genre:)) a").forEach {
-			genres.add(
-				MangaTag(
-					title = it.text().removeSuffix(",").trim(),
-					key = it.attr("href").substringAfterLast("/genre/").substringBefore("/"),
-					source = source,
-				),
-			)
+		val genres = buildSet {
+			doc.select("span.entry-terms:has(span:contains(Genre:)) a, .entry-header p a[href*=genre]").forEach { element ->
+				val key = element.attr("href").substringAfterLast("/genre/").substringBefore("/").trim()
+				val tagTitle = element.text().removeSuffix(",").trim()
+				if (key.isNotEmpty() && tagTitle.isNotEmpty()) {
+					add(MangaTag(title = tagTitle.toTitleCase(), key = "$TAG_PREFIX_GENRE$key", source = source))
+				}
+			}
+			doc.select("span.entry-categories a[href]").forEach { element ->
+				val key = element.attr("href").trimEnd('/').substringAfterLast('/').trim()
+				val tagTitle = element.text().removeSuffix(",").trim()
+				if (key.isNotEmpty() && tagTitle.isNotEmpty()) {
+					add(MangaTag(title = tagTitle.toTitleCase(), key = "$TAG_PREFIX_CATEGORY$key", source = source))
+				}
+			}
+			doc.select("span.entry-tags a[href*=/tag/]").forEach { element ->
+				val key = element.attr("href").substringAfterLast("/tag/").substringBefore("/").trim()
+				val tagTitle = element.text().removeSuffix(",").trim()
+				if (key.isNotEmpty() && tagTitle.isNotEmpty()) {
+					add(MangaTag(title = tagTitle.toTitleCase(), key = "$TAG_PREFIX_POST_TAG$key", source = source))
+				}
+			}
 		}
 
-		val state = when (doc.select("a[href*=status]").firstOrNull()?.text()) {
+		val state = when (doc.selectFirst("a[href*=status]")?.textOrNull()) {
 			"Ongoing" -> MangaState.ONGOING
 			"Completed" -> MangaState.FINISHED
-            "Hiatus" -> MangaState.PAUSED
-            "Dropped" -> MangaState.ABANDONED
+			"Hiatus" -> MangaState.PAUSED
+			"Dropped" -> MangaState.ABANDONED
 			else -> null
 		}
 
-		val chapters = parseChapters(doc)
+		val coverUrl = manga.coverUrl ?: runCatchingCancellable {
+			val searchUrl = urlBuilder()
+				.addQueryParameter("s", manga.url.toAbsoluteUrl(domain))
+				.build()
+			val searchDoc = webClient.httpGet(searchUrl).parseHtml()
+			removeThumbnailResize(findImageSrc(searchDoc.selectFirst("div.ep-search-content div.entry-content img")))
+		}.getOrNull()
+
+		val chapters = parseChapters(doc, manga.url)
 
 		return manga.copy(
+			title = rawTitle?.let(::cleanTitle)?.ifEmpty { null } ?: manga.title,
 			altTitles = altTitles,
+			coverUrl = coverUrl,
 			description = description,
 			tags = genres,
 			state = state,
@@ -308,20 +355,17 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 		)
 	}
 
-
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
 
-		val images = doc.select("div.entry-content img.img-myreadingmanga, div.entry-content div > img")
-			.filter { element ->
-				val src = findImageSrc(element)
-				src != null && !src.contains("GH-") && !src.contains("nucarnival") &&
-					!src.contains("/wp-content/uploads/202") // Exclude old uploads that might be ads
-			}
+		val images = (doc.select("div.entry-content img") + doc.select("div.separator img[data-src]"))
 			.mapNotNull { findImageSrc(it) }
+			.filterNot { src ->
+				src.contains("GH-") || src.contains("nucarnival")
+			}
 			.distinct()
 
-		return images.mapIndexed { index, url ->
+		return images.map { url ->
 			MangaPage(
 				id = generateUid(url),
 				url = url,
@@ -332,41 +376,70 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 	}
 
 	private suspend fun fetchTags(): Set<MangaTag> {
-		val doc = webClient.httpGet("https://$domain/").parseHtml()
-		return doc.select("h4.widget-title.widgettitle:contains(Genres) + .tagcloud a")
-			.mapToSet { element ->
+		val searchUrl = urlBuilder().addQueryParameter("s", "").build()
+		val doc = webClient.httpGet(searchUrl).parseHtml()
+		val tags = linkedSetOf<MangaTag>()
 
-				MangaTag(
-					title = element.text().substringBefore(" ("),
-					key = element.attr("href").trimEnd('/').substringAfterLast('/'),
-					source = source,
-				)
+		doc.select("div.ep-filter-widget div.term[data-term-slug]").forEach { term ->
+			val slug = term.attr("data-term-slug").trim()
+			val href = term.selectFirst("a")?.attr("href").orEmpty()
+			val title = term.selectFirst("a")?.textOrNull()?.toTitleCase() ?: return@forEach
+			if (slug.isEmpty()) return@forEach
+
+			val prefix = when {
+				"ep_filter_genre=" in href -> TAG_PREFIX_GENRE
+				"ep_filter_category=" in href -> TAG_PREFIX_CATEGORY
+				"ep_filter_post_tag=" in href -> TAG_PREFIX_POST_TAG
+				else -> return@forEach
 			}
+			tags.add(
+				MangaTag(
+					title = title,
+					key = "$prefix$slug",
+					source = source,
+				),
+			)
+		}
+
+		if (tags.isNotEmpty()) {
+			return tags
+		}
+
+		return doc.select(".tagcloud a[href*=/genre/]").mapToSet { element ->
+			MangaTag(
+				title = element.text().substringBefore(" (").trim().toTitleCase(),
+				key = TAG_PREFIX_GENRE + element.attr("href").trimEnd('/').substringAfterLast('/'),
+				source = source,
+			)
+		}
 	}
 
-	private val titleRegex = Pattern.compile("""\[[^]]*]""")
-    private val imgRegex = Pattern.compile("""\.(jpg|png|jpeg|webp)""")
+	private fun cleanTitle(title: String): String =
+		title.replace(TITLE_REGEX, "").substringBeforeLast("(").trim()
 
-    private fun findImageSrc(element: Element?): String? {
-        element ?: return null
+	private fun removeThumbnailResize(thumbnailUrl: String?): String? =
+		thumbnailUrl?.replace(RESIZED_THUMBNAIL_REGEX, "")
 
-        return when {
-            element.hasAttr("data-src") && imgRegex.matcher(element.attr("data-src")).find() ->
-                element.absUrl("data-src")
-            element.hasAttr("data-cfsrc") && imgRegex.matcher(element.attr("data-cfsrc")).find() ->
-                element.absUrl("data-cfsrc")
-            element.hasAttr("src") && imgRegex.matcher(element.attr("src")).find() ->
-                element.absUrl("src")
-            element.hasAttr("data-lazy-src") ->
-                element.absUrl("data-lazy-src")
-            else -> null
-        }
-    }
+	private fun findImageSrc(element: Element?): String? {
+		element ?: return null
 
-	private fun parseChapters(document: Document): List<MangaChapter> {
+		return when {
+			element.attr("data-src").contains(EXTENSION_REGEX) ->
+				element.attrAsAbsoluteUrlOrNull("data-src")
+			element.attr("data-cfsrc").contains(EXTENSION_REGEX) ->
+				element.attrAsAbsoluteUrlOrNull("data-cfsrc")
+			element.attr("src").contains(EXTENSION_REGEX) ->
+				element.attrAsAbsoluteUrlOrNull("src")
+			element.hasAttr("data-lazy-src") ->
+				element.attrAsAbsoluteUrlOrNull("data-lazy-src")
+			else -> element.src()
+		}
+	}
+
+	private fun parseChapters(document: Document, mangaRelativeUrl: String): List<MangaChapter> {
 		val chapters = mutableListOf<MangaChapter>()
-		val mangaUrl = document.baseUri().removeSuffix("/")
-		val date = parseDate(document.select("time.entry-time").text())
+		val baseRelativeUrl = mangaRelativeUrl.removeSuffix("/")
+		val date = parseDate(document.selectFirst("time.entry-time")?.text().orEmpty())
 
 		// Look for chapter information
 		val chapterClass = document.selectFirst("div.chapter-class")
@@ -377,7 +450,7 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 			var nextElement = chapterClass.nextElementSibling()
 			while (nextElement != null && nextElement.tagName() != "div") {
 				if (nextElement.tagName() == "p" && nextElement.text().contains("Chapter", ignoreCase = true)) {
-					chapterTitle = nextElement.text().trim()
+					chapterTitle = nextElement.textOrNull()
 					break
 				}
 				nextElement = nextElement.nextElementSibling()
@@ -385,26 +458,27 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 		}
 
 		// Check for pagination
-		val paginationInContent =
-			document.select("div.entry-pagination a.page-numbers, div.chapter-class .entry-pagination a.page-numbers")
-				.mapNotNull { it.text().toIntOrNull() }
-				.maxOrNull()
+		val paginationInContent = document
+			.select("div.entry-pagination a.page-numbers, div.chapter-class .entry-pagination a.page-numbers, a.page-numbers")
+			.mapNotNull { it.text().toIntOrNull() }
+			.maxOrNull()
 
 		if (paginationInContent != null && paginationInContent > 1) {
-			// Multi-page manga with chapters
+			// Multiple-page manga with chapters
 			for (i in 1..paginationInContent) {
 				val title = when {
 					chapterTitle != null && i == 1 -> chapterTitle
 					chapterTitle != null -> chapterTitle.replace("1", i.toString())
-					else -> "Chapter $i"
+					else -> "Part $i"
 				}
+				val chapterUrl = if (i == 1) baseRelativeUrl else "$baseRelativeUrl/$i/"
 
 				chapters.add(
 					MangaChapter(
-						id = generateUid("$mangaUrl/$i"),
+						id = generateUid("$baseRelativeUrl/$i"),
 						title = title,
 						number = i.toFloat(),
-						url = if (i == 1) mangaUrl else "$mangaUrl/$i/",
+						url = chapterUrl,
 						uploadDate = date,
 						source = source,
 						scanlator = null,
@@ -417,10 +491,10 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 			// Single page manga or no pagination found
 			chapters.add(
 				MangaChapter(
-					id = generateUid(mangaUrl),
+					id = generateUid(baseRelativeUrl),
 					title = chapterTitle ?: "Complete",
 					number = 1f,
-					url = mangaUrl,
+					url = baseRelativeUrl,
 					uploadDate = date,
 					source = source,
 					scanlator = null,
@@ -434,16 +508,21 @@ internal class MyReadingManga(context: MangaLoaderContext) :
 	}
 
 	private fun parseDate(date: String): Long {
+		if (date.isBlank()) return 0L
 		return try {
-			SimpleDateFormat("MMMM dd, yyyy", Locale.US).parse(date)?.time ?: 0
+			SimpleDateFormat("MMMM d, yyyy", Locale.US).parse(date)?.time ?: 0L
 		} catch (_: Exception) {
 			0L
 		}
 	}
 
-    private fun randomString(length: Int): String {
-        val charPool = ('a'..'z') + ('A'..'Z')
-        return List(length) { charPool.random() }.joinToString("")
-    }
+	private companion object {
+		const val TAG_PREFIX_GENRE = "genre:"
+		const val TAG_PREFIX_CATEGORY = "cat:"
+		const val TAG_PREFIX_POST_TAG = "tag:"
+		val TITLE_REGEX = Regex("""\[[^]]*]""")
+		val EXTENSION_REGEX = Regex("""\.(jpg|png|jpeg|webp)""", RegexOption.IGNORE_CASE)
+		val RESIZED_THUMBNAIL_REGEX = Regex("""-\d+x\d+(?=\.\w+$)""")
+	}
 }
 
