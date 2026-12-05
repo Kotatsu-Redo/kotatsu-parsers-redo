@@ -13,8 +13,10 @@ import java.util.*
 
 private const val CHARACTER_TAG_LABEL = "[character] "
 private const val PARODY_TAG_LABEL = "[parody] "
+private const val ARTIST_TAG_LABEL = "[artist] "
 private const val CHARACTER_KEY_PREFIX = "character:"
 private const val PARODY_KEY_PREFIX = "parody:"
+private const val ARTIST_KEY_PREFIX = "artist:"
 
 @MangaSourceParser("NHENTAI", "NHentai.net", type = ContentType.HENTAI)
 internal class NHentaiParser(context: MangaLoaderContext) :
@@ -263,12 +265,18 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 	override fun Element.parseTags(): Set<MangaTag> = emptySet()
 
 	/**
-	 * Characters and parodies are kept in the same list as the tags and told apart by `type`. They are shown on a
-	 * title's page but are not offered as filter options; the key carries the type for [buildQuery], the title
-	 * carries a label for the reader. Tags keep their old keys, which the app has already stored.
+	 * Characters, parodies and artists are kept in the same list as the tags and told apart by `type`. They are
+	 * shown on a title's page but are not offered as filter options; the key carries the type for [buildQuery],
+	 * the title carries a label for the reader. Tags keep their old keys, which the app has already stored.
+	 *
+	 * The app shows the tags in the order they are given, so the typed ones go first. Characters are capitalized
+	 * word by word; parodies and artists are kept as the site spells them.
 	 */
 	private fun JSONObject.parseTags(): ParsedTags {
-		val tags = mutableSetOf<MangaTag>()
+		val tags = LinkedHashSet<MangaTag>()
+		val characters = LinkedHashSet<MangaTag>()
+		val parodies = LinkedHashSet<MangaTag>()
+		val artists = LinkedHashSet<MangaTag>()
 		val authors = mutableSetOf<String>()
 		var branch: String? = null
 		val tagsArray = optJSONArray("tags") ?: return ParsedTags(tags, authors, branch)
@@ -278,7 +286,17 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 			val name = tagObj.optString("name")
 			val slug = tagObj.optString("slug").ifEmpty { name }
 			when (type) {
-				"artist", "group" -> authors.add(name.toTitleCase())
+				"artist" -> {
+					authors.add(name.toTitleCase())
+					artists.add(
+						MangaTag(
+							key = ARTIST_KEY_PREFIX + slug,
+							title = ARTIST_TAG_LABEL + name,
+							source = source,
+						),
+					)
+				}
+				"group" -> authors.add(name.toTitleCase())
 				"tag", "category" -> tags.add(MangaTag(key = name, title = name.toTitleCase(), source = source))
 				"language" -> {
 					if (branch == null && name != "translated") {
@@ -286,24 +304,31 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 					}
 					tags.add(MangaTag(key = name, title = name.toTitleCase(), source = source))
 				}
-				"character" -> tags.add(
+				"character" -> characters.add(
 					MangaTag(
 						key = CHARACTER_KEY_PREFIX + slug,
-						title = CHARACTER_TAG_LABEL + name.toTitleCase(),
+						title = CHARACTER_TAG_LABEL + name.toWordTitleCase(),
 						source = source,
 					),
 				)
-				"parody" -> tags.add(
+				"parody" -> parodies.add(
 					MangaTag(
 						key = PARODY_KEY_PREFIX + slug,
-						title = PARODY_TAG_LABEL + name.toTitleCase(),
+						title = PARODY_TAG_LABEL + name,
 						source = source,
 					),
 				)
 			}
 		}
-		return ParsedTags(tags, authors, branch)
+		val allTags = LinkedHashSet<MangaTag>(characters.size + parodies.size + artists.size + tags.size)
+		allTags.addAll(characters)
+		allTags.addAll(parodies)
+		allTags.addAll(artists)
+		allTags.addAll(tags)
+		return ParsedTags(allTags, authors, branch)
 	}
+
+	private fun String.toWordTitleCase(): String = split(' ').joinToString(" ") { it.toTitleCase() }
 
 	private fun buildQuery(tags: Collection<MangaTag>, language: Locale?): String {
 		val joiner = StringUtil.StringJoiner(" ")
@@ -312,6 +337,7 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 			val field = when {
 				key.startsWith(CHARACTER_KEY_PREFIX) -> "character"
 				key.startsWith(PARODY_KEY_PREFIX) -> "parody"
+				key.startsWith(ARTIST_KEY_PREFIX) -> "artist"
 				else -> "tag"
 			}
 			val value = if (field == "tag") key else key.substringAfter(':')
