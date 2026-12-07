@@ -24,14 +24,16 @@ import org.koitharu.kotatsu.parsers.exception.AuthRequiredException
 import org.koitharu.kotatsu.parsers.exception.ParseException
 import org.koitharu.kotatsu.parsers.model.*
 import org.koitharu.kotatsu.parsers.util.*
+import org.koitharu.kotatsu.parsers.util.json.getFloatOrDefault
 import org.koitharu.kotatsu.parsers.util.json.getStringOrNull
 import org.koitharu.kotatsu.parsers.util.json.mapJSON
+import org.koitharu.kotatsu.parsers.util.json.mapJSONNotNull
+import org.koitharu.kotatsu.parsers.util.json.mapJSONNotNullToSet
 import org.koitharu.kotatsu.parsers.util.suspendlazy.suspendLazy
 import java.net.HttpURLConnection
 import java.text.SimpleDateFormat
 import java.util.*
 
-private const val PAGE_SIZE = 50
 private const val NSFW_ALERT = "сексуальные сцены"
 private const val NOTHING_FOUND = "Ничего не найдено"
 private const val MIN_IMAGE_SIZE = 1024L
@@ -108,23 +110,93 @@ internal abstract class GroupleParser(
     }
 
     override suspend fun getList(offset: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-        val domain = domain
-        // A user tag (the "#" ones on a title's page) is not a genre: the advanced search cannot take it, its own page can
         val userTag = filter.tags.singleOrNull()?.takeIf { it.isUserTag() }
-        val root = if (filter.isEmpty()) {
-            webClient.httpGet(
-                "https://$domain/list?sortType=${
-                    getSortKey(order)
-                }&offset=${offset upBy PAGE_SIZE}",
-            ).parseHtml().body().let { doc -> (doc.getElementById("mangaBox") ?: doc.getElementById("mangaResults")) }
-        } else if (userTag != null && filter.copy(tags = emptySet()).isEmpty()) {
-            webClient.httpGet(
-                "https://$domain/list/tag/${userTag.key}?sortType=${getSortKey(order)}&offset=${offset upBy PAGE_SIZE}",
-            ).parseHtml().body().let { doc -> (doc.getElementById("mangaBox") ?: doc.getElementById("mangaResults")) }
-        } else {
-            advancedSearch(offset, order, filter).parseHtml()
+        return when {
+            filter.isEmpty() -> getCatalog(offset, order)
+            userTag != null && filter.copy(tags = emptySet()).isEmpty() -> getByUserTag(offset, order, userTag)
+            else -> getByAdvancedSearch(offset, order, filter)
         }
-        checkNotNull(root) { "Root not found" }
+    }
+
+    /**
+     * The old engine still renders the catalog on the server. Keep using it where it does, so the order and the
+     * titles of the old mirrors stay exactly as they were; the new engine's page is an empty grid, and only then
+     * the JSON API is used.
+     */
+    private suspend fun getCatalog(offset: Int, order: SortOrder): List<Manga> {
+        val doc = webClient.httpGet(
+            urlBuilder()
+                .addPathSegment("list")
+                .addQueryParameter("sortType", getLegacySortKey(order))
+                .addQueryParameter("offset", offset.toString())
+                .build(),
+        ).parseHtml()
+        val legacy = doc.body().let { body -> body.getElementById("mangaBox") ?: body.getElementById("mangaResults") }
+        if (legacy != null) {
+            val tiles = legacy.selectFirst("div.tiles.row")
+            if (tiles != null) {
+                return tiles.select("div.tile").mapNotNull(::parseManga)
+            }
+            if (legacy.getElementsContainingOwnText(NOTHING_FOUND).isNotEmpty()) {
+                return emptyList()
+            }
+        }
+        return getCatalogFromApi(offset, order)
+    }
+
+    /**
+     * The new engine's catalog: the page is an empty grid the site fills from its own JSON API. Every mirror
+     * serves that API, the ones on the new engine and the old ones alike.
+     */
+    private suspend fun getCatalogFromApi(offset: Int, order: SortOrder): List<Manga> {
+        val json = webClient.httpGet(
+            urlBuilder()
+                .addPathSegment("api")
+                .addPathSegment("catalog")
+                .addPathSegment("search")
+                .addQueryParameter("q", "")
+                .addQueryParameter("offset", offset.toString())
+                .addQueryParameter("sortType", getApiSortKey(order))
+                .addQueryParameter("years", "$YEAR_MIN,$YEAR_MAX")
+                .build(),
+        ).parseJson()
+        return json.optJSONArray("list")?.mapJSONNotNull(::parseCatalogItem).orEmpty()
+    }
+
+    /**
+     * A tag opened from a title's page. Its listing is still rendered by the server, but in the new card markup
+     * rather than the old tiles.
+     */
+    private suspend fun getByUserTag(offset: Int, order: SortOrder, tag: MangaTag): List<Manga> {
+        val doc = webClient.httpGet(
+            urlBuilder()
+                .addPathSegment("list")
+                .addPathSegment("tag")
+                .addPathSegment(tag.key)
+                .addQueryParameter("sortType", getApiSortKey(order))
+                .addQueryParameter("offset", offset.toString())
+                .build(),
+        ).parseHtml()
+        val cards = doc.select("a.entity-card-tile")
+        if (cards.isNotEmpty()) {
+            return cards.mapNotNull(::parseCard)
+        }
+        val tiles = doc.selectFirst("div.tiles.row")
+        if (tiles == null) {
+            if (doc.getElementsContainingOwnText(NOTHING_FOUND).isNotEmpty()) {
+                return emptyList()
+            }
+            doc.parseFailed("No tiles found")
+        }
+        return tiles.select("div.tile").mapNotNull(::parseManga)
+    }
+
+    private suspend fun getByAdvancedSearch(
+        offset: Int,
+        order: SortOrder,
+        filter: MangaListFilter,
+    ): List<Manga> {
+        val root = advancedSearch(offset, order, filter).parseHtml()
         val tiles = root.selectFirst("div.tiles.row")
         if (tiles == null) {
             if (root.getElementsContainingOwnText(NOTHING_FOUND).isNotEmpty()) {
@@ -134,6 +206,95 @@ internal abstract class GroupleParser(
         }
         return tiles.select("div.tile").mapNotNull(::parseManga)
     }
+
+    private fun parseCatalogItem(jo: JSONObject): Manga? {
+        val linkName = jo.optJSONObject("elementId")?.getStringOrNull("linkName") ?: return null
+        val title = jo.getStringOrNull("name") ?: return null
+        val relUrl = "/$linkName"
+        val rate = jo.optJSONObject("rating")?.getFloatOrDefault("rate", 0f) ?: 0f
+        return Manga(
+            id = generateUid(relUrl),
+            title = title,
+            altTitles = emptySet(),
+            url = relUrl,
+            publicUrl = relUrl.toAbsoluteUrl(domain),
+            rating = if (rate > 0f) (rate / 10f).coerceAtMost(1f) else RATING_UNKNOWN,
+            contentRating = if (isNsfwSource) ContentRating.ADULT else null,
+            coverUrl = jo.getStringOrNull("picUrl"),
+            tags = jo.optJSONArray("elements")?.mapJSONNotNullToSet(::parseCatalogTag).orEmpty(),
+            state = jo.getStringOrNull("productionStatus")?.toMangaState(),
+            authors = emptySet(),
+            description = jo.getStringOrNull("description"),
+            source = source,
+        )
+    }
+
+    private fun parseCatalogTag(jo: JSONObject): MangaTag? {
+        val type = jo.getStringOrNull("typeName") ?: return null
+        if (type != "genre" && type != "tag") {
+            return null
+        }
+        val name = jo.getStringOrNull("name")?.toTitleCase() ?: return null
+        val id = jo.optLong("id", 0L)
+        if (id == 0L) {
+            return null
+        }
+        return MangaTag(
+            title = if (type == "tag") "#$name" else name,
+            key = id.toString(),
+            source = source,
+        )
+    }
+
+    private fun parseCard(node: Element): Manga? {
+        val href = node.attrAsRelativeUrlOrNull("href") ?: return null
+        val title = node.selectFirst("div.entity-card-tile__title")?.textOrNull() ?: return null
+        val rating = node.selectFirst("app-user-rating-value span")
+            ?.textOrNull()?.toFloatOrNull()?.div(10f)?.takeIf { it in 0f..1f } ?: RATING_UNKNOWN
+        return Manga(
+            id = generateUid(href),
+            title = title,
+            altTitles = emptySet(),
+            url = href,
+            publicUrl = href.toAbsoluteUrl(domain),
+            rating = rating,
+            contentRating = if (isNsfwSource) ContentRating.ADULT else null,
+            coverUrl = node.selectFirst("img.ui-cover")?.attrAsAbsoluteUrlOrNull("data-src")
+                ?: node.selectFirst("img")?.attrAsAbsoluteUrlOrNull("src"),
+            tags = emptySet(),
+            state = null,
+            authors = emptySet(),
+            source = source,
+        )
+    }
+
+    private fun String.toMangaState(): MangaState? = when (this) {
+        "FINISHED" -> MangaState.FINISHED
+        "PROGRESS" -> MangaState.ONGOING
+        "ABANDONED", "ABANDONED_POPULAR" -> MangaState.ABANDONED
+        "UPCOMING", "WAIT_UPLOAD" -> MangaState.UPCOMING
+        "PAUSED" -> MangaState.PAUSED
+        else -> null
+    }
+
+    /**
+     * The catalog API carries no description, and a title's page may be without one: the entity API has it,
+     * keyed by the same link name as the page. Used only when the page has none.
+     */
+    private suspend fun fetchDescription(manga: Manga): String? = runCatchingCancellable {
+        val linkName = manga.url.substringBefore('?').substringBefore('#').trim('/').substringAfterLast('/')
+        if (linkName.isEmpty()) {
+            return@runCatchingCancellable null
+        }
+        webClient.httpGet(
+            urlBuilder()
+                .addPathSegment("api")
+                .addPathSegment("catalog")
+                .addPathSegment("creation")
+                .addQueryParameter("linkName", linkName)
+                .build(),
+        ).parseJson().getStringOrNull("description")
+    }.getOrNull()
 
     override suspend fun getDetails(manga: Manga): Manga {
         val response = webClient.httpGet(manga.url.toAbsoluteUrl(domain))
@@ -227,7 +388,9 @@ internal abstract class GroupleParser(
                 ?.takeIf { it.isNotEmpty() }
             ?: manga.altTitles,
             publicUrl = response.request.url.toString(),
-            description = newDescription ?: root.selectFirst("div.manga-description")?.html(),
+            description = newDescription
+                ?: root.selectFirst("div.manga-description")?.html()
+                ?: fetchDescription(manga),
             rating = newRating ?: manga.rating,
             largeCoverUrl = coverImg?.attrAsAbsoluteUrlOrNull("data-full"),
             coverUrl = manga.coverUrl
@@ -507,7 +670,7 @@ internal abstract class GroupleParser(
         else -> source
     }
 
-    private fun getSortKey(sortOrder: SortOrder) = when (sortOrder) {
+    private fun getLegacySortKey(sortOrder: SortOrder) = when (sortOrder) {
         SortOrder.ALPHABETICAL -> "name"
         SortOrder.POPULARITY -> "rate"
         SortOrder.UPDATED -> "updated"
@@ -517,6 +680,16 @@ internal abstract class GroupleParser(
 
         SortOrder.RATING -> "votes"
         else -> "rate"
+    }
+
+    private fun getApiSortKey(sortOrder: SortOrder) = when (sortOrder) {
+        SortOrder.ALPHABETICAL -> "NAME"
+        SortOrder.POPULARITY -> "POPULARITY"
+        SortOrder.UPDATED -> "DATE_UPDATE"
+        SortOrder.ADDED -> "YEAR"
+        SortOrder.NEWEST -> "DATE_CREATE"
+        SortOrder.RATING -> "USER_RATING"
+        else -> "RATING"
     }
 
     private suspend fun advancedSearch(offset: Int, order: SortOrder, filter: MangaListFilter): Response {
@@ -552,15 +725,7 @@ internal abstract class GroupleParser(
         )
         url.addQueryParameter(
             "sortType",
-            when (order) {
-                SortOrder.RATING -> "USER_RATING"
-                SortOrder.ALPHABETICAL -> "NAME"
-                SortOrder.ADDED -> "YEAR"
-                SortOrder.POPULARITY -> "POPULARITY"
-                SortOrder.NEWEST -> "DATE_CREATE"
-                SortOrder.UPDATED -> "DATE_UPDATE"
-                else -> "RATING"
-            },
+            getApiSortKey(order),
         )
         filter.states.forEach { state ->
             when (state) {
