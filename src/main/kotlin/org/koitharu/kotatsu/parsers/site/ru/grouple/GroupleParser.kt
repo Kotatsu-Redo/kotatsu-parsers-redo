@@ -378,6 +378,15 @@ internal abstract class GroupleParser(
                 source = source,
             )
         }
+        // The catalog render puts the same genre on both the legend and the card, with two different keys:
+        // a numeric id from the API and the site's slug. Two MangaTag objects with one title are not a set
+        // duplicate, so keep the slug: it is the key the filter options and the advanced search use.
+        val uniqueTags = tags
+            .groupBy { it.title }
+            .mapValues { (title, variants) ->
+                variants.singleOrNull() ?: variants.firstOrNull { !it.key.isNumeric() }
+                    ?: variants.first()
+            }.values.toSet()
         return manga.copy(
             source = newSource,
             title = doc.metaValue("name") ?: manga.title,
@@ -396,7 +405,7 @@ internal abstract class GroupleParser(
             coverUrl = manga.coverUrl
                 ?: newCover?.attrAsAbsoluteUrlOrNull("src")
                 ?: coverImg?.attrAsAbsoluteUrlOrNull("data-thumb")?.replace("_p.", "."),
-            tags = tags,
+            tags = uniqueTags,
             state = when {
                 isRestricted -> MangaState.RESTRICTED
                 newProductionStatus != null -> when (newProductionStatus) {
