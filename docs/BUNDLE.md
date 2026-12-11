@@ -14,6 +14,11 @@ made of: the parsers, the contract and its record, or the build. A commit that o
 workflows starts nothing, and neither does one whose message has `[skip ci]` in it. It can also be started by
 hand from the Actions tab, on `master`, with nothing to fill in.
 
+It publishes only when the code of the sources (the `.kt` files under `src/main/kotlin/.../parsers/site/` and the
+`.java` ones under `src/main/java/.../parsers/site/`) differs from the last publication's. Otherwise every app
+would download the same parsers again, so the run ends there, green, with a notice. A change to the core, the
+build or the tests alone goes out with the next publication, which is built from all of `master`.
+
 When GitHub names the owner (the one account named in the workflow) as the one who pushed, merged or started
 it, it goes straight through. For anyone else it waits for a reviewer to approve it from the page of the run
 ("Review deployments"): see [Who is asked to confirm](#who-is-asked-to-confirm). Either way it does two
@@ -35,9 +40,6 @@ tested against the sites when publishing.** That is done for every pull request,
 [PULL_REQUESTS.md](PULL_REQUESTS.md). What is pushed to `master` without a pull request is tested by whoever
 pushes it, or not at all.
 
-A run started by hand publishes whatever is on `master`, also when no parser changed since the last
-publication: every app then downloads the same parsers once more. Do that when there is something to send.
-
 Runs go one at a time. While one is running, or waiting for its confirmation, only the newest of the later
 ones is kept waiting; the ones in between are dropped, as what the newest publishes contains theirs. A run
 that gets to publishing after the parsers on `master` have changed again stops there, and leaves it to the run
@@ -56,6 +58,9 @@ Two things follow that are easy to miss:
   source without a parser, parsers using something the apps do not have, or a key that is missing or not the one
   the apps trust. "No key to sign the parsers with" means the secret is not in the `PARSERS_SIGNING_KEY`
   environment: see [The key](#the-key).
+- **The run is green and published nothing**, with "The code of the sources is the same as in the last
+  publication": the commit changed only the core, the build, the tests or the like. That goes out with the next
+  change to a source. To send a change to the core on its own, change a source along with it.
 - **The owner's own run waits at "publish" for a review:** the `PARSERS_SIGNING_KEY` environment has required
   reviewers. Approve it from the page of the run, and untick them in the environment's settings.
 - **Somebody else's run stops at "confirm" with an error:** either a reviewer rejected it, or the
@@ -90,8 +95,9 @@ nothing, whatever was approved before: they start a new run, which is asked abou
 
 This keeps a publication from going out that nobody in charge looked at. It does not stop somebody with write
 access from changing the workflow itself, by a push to `master` or by merging a pull request of their own:
-who can do that is what the repository's access list and its ruleset decide, and the ruleset of
-[PULL_REQUESTS.md](PULL_REQUESTS.md) asks for passing checks, not for a second person.
+who can do that is what the repository's access list and its ruleset decide. The ruleset of
+[PULL_REQUESTS.md](PULL_REQUESTS.md) asks for passing checks, and for a code owner's approval only when a pull
+request changes more than the sources: the workflows are among those files, and admins are let through.
 
 ### Taking a publication back
 

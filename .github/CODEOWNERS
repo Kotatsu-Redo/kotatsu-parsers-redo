@@ -1,0 +1,17 @@
+# Who has to approve a pull request that changes a file, once the ruleset of master asks for the review of code
+# owners (docs/PULL_REQUESTS.md, "Setting it up, once"). GitHub reads this file from master, so a pull request cannot
+# change whose approval it needs, not even by changing this file.
+#
+# Everything is owned, and the last lines that match a file leave it without an owner: the Kotlin of the sources, with
+# their base classes and helpers, which the tests of a pull request vouch for, the documentation, which runs nothing,
+# and the summary every build writes again. A pull request that changes nothing else needs no approval and is merged
+# on green checks. isFreeToChange in buildSrc/src/main/kotlin/tasks/tests/SelectParserTestsTask.kt draws the same
+# line: change both together.
+
+*                                                    @clquwu
+
+/src/main/kotlin/org/koitharu/kotatsu/parsers/site/**/*.kt
+/docs/
+/README.md
+/CONTRIBUTING.md
+/.github/summary.yaml

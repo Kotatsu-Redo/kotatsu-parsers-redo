@@ -149,4 +149,4 @@ jobs:
           cache-read-only: true
 
       # What "Publish parsers bundle" would refuse, found here and not on the day of publishing
-      - run: ./gradlew test --tests '*ParsersBundleTest' checkParsersBundle
+      - run: ./gradlew test --tests '*ParsersBundleTest' --tests '*TextChaptersTest' checkParsersBundle

@@ -101,6 +101,18 @@ internal class ParsersBundleTest {
 		assertEquals(source, error.source)
 	}
 
+	@Test
+	fun `novel and book sources serialize and instantiate cleanly`() {
+		for (type in listOf(ContentType.NOVEL, ContentType.BOOK)) {
+			val source = bundle.sources.firstOrNull { it.contentType == type } ?: continue
+			val restored = writeAndRead(source)
+			assertEquals(source, restored)
+			assertEquals(type, restored.contentType)
+			assertNotEquals(MangaParserSource::class.java, restored.javaClass)
+			assertSame(source, bundle.newParser(restored, MangaLoaderContextMock).source)
+		}
+	}
+
 	private inline fun <reified T : Any> writeAndRead(value: T): T {
 		val bytes = ByteArrayOutputStream().also { out -> ObjectOutputStream(out).use { it.writeObject(value) } }.toByteArray()
 		assertTrue(!String(bytes, Charsets.ISO_8859_1).contains("MangaParserSource"))

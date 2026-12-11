@@ -21,6 +21,13 @@ public enum class ContentType {
 	 */
 	COMICS,
 
+	/**
+	 * A text source: web novels and light novels. Chapters are text, not images.
+	 *
+	 * [org.koitharu.kotatsu.parsers.MangaParser.getPages] returns exactly one page, whose `url` is the chapter's own
+	 * url, and [org.koitharu.kotatsu.parsers.MangaParser.getPageUrl] returns the chapter body as a
+	 * `data:text/html;charset=utf-8;base64,...` url. The text is never put into a `MangaPage`.
+	 */
 	NOVEL,
 
 	/**
@@ -33,4 +40,12 @@ public enum class ContentType {
 	ARTIST_CG,
 	GAME_CG,
 	OTHER,
+
+	/**
+	 * A text source: books. Chapters are text, not images, and are delivered exactly as for [NOVEL]: one page whose
+	 * `url` is the chapter's own url, and a `data:text/html;charset=utf-8;base64,...` url from `getPageUrl`.
+	 *
+	 * Last, so that the positions of the values before it stay as they were in contract version 1.
+	 */
+	BOOK,
 }

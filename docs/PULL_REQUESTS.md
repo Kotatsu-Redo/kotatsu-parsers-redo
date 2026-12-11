@@ -12,17 +12,32 @@ This is also the only place parsers are tested against their sites: publishing d
 
 1. **Its checks run** (`pull-request.yml`), with nothing to do for anyone:
    - **Parser tests**: the sources it changes are run against their sites, with `MangaParserTest` (see
-     [Which sources are tested](#which-sources-are-tested)). The results are on the page of the run.
-     Green only when everything tested passed. A failing source, one Cloudflare kept the tests away from, or a
-     change no test covers makes it red: that is for a person to look at.
-   - **Parsers bundle**: the parsers must still fit the apps already installed.
+     [Which sources are tested](#which-sources-are-tested)). For novel and book sources (`ContentType.NOVEL` and
+     `ContentType.BOOK`), `pages` checks that `getPages` returns one chapter-url page and `getPageUrl` returns a
+     non-empty HTML `data:text/html;charset=utf-8;base64,...` payload, and empty tag lists are allowed (see
+     [TEXT_SOURCES.md](TEXT_SOURCES.md)). The results are on the page of the run.
+     Green only when everything tested passed. A failing source, one Cloudflare or a sign-in requirement kept the
+     tests away from, a change no test covers, or the removal of a source whose site is not shown to be gone makes it
+     red: that is for a person to look at. So does any change outside the parser sources (the tests, the build, the
+     workflows, the core), however good the results: the check is for fixing sources and taking broken ones out,
+     and the rest is what it is made of or what every source runs through. Free to change are the `.kt` files
+     under `src/main/kotlin/.../parsers/site/` (base classes and helpers included), the documentation, and
+     `.github/summary.yaml`, which every build writes again. Removing a source that a test names by hand is red
+     too, since the test has to change with it.
+     Small failures are shown and do not make it red: the icon, the address the site redirects to, opening a
+     link, the language filter, filtering by two genres at once, a cover that does not load, pages of the list
+     that overlap, genres that are not capitalized, two chapters with the same number. A manga without a
+     description is not a failure at all.
+   - **Parsers bundle**: the parsers must still fit the apps already installed (`ParsersBundleTest`,
+     `TextChaptersTest`, and `checkParsersBundle`).
 2. **A maintainer reads the diff** and presses *Enable auto-merge* on the pull request. That can be done at once,
    without waiting for the checks.
 3. **GitHub merges it when both checks are green.** If they already are, the button merges right away. If a check
    is red, nothing is merged; a maintainer can still merge by hand after looking at why (a site that is down or
    behind Cloudflare, for instance).
 
-For a pull request of your own, step 2 is one click when you open it.
+For a pull request of your own, step 2 is one click when you open it. One that changes files outside the sources
+is red and waits for a code owner, and nobody can approve their own pull request: it is merged by hand, by an admin.
 
 ## Which sources are tested
 
@@ -31,12 +46,21 @@ For a pull request of your own, step 2 is one click when you open it.
   such as `MadaraParser` (its subclasses), or a helper in a site folder (the sources of that folder, and those
   whose base class is in it). Testing all of them would mean hundreds of sites for one changed line.
 - When anything that every source goes through changed, `core`, `util`, the contract, the build itself, 30
-  sources taken from all of them are tested as well.
+  sources taken from all of them are tested as well. That shows what such a change breaks, and the check is red
+  anyway: see above.
 - The samples are picked by the commit, so running again tests the same ones.
 - Sources marked `@Broken` are left out.
-- A change that leaves nothing to test, a deleted source or one that is only in broken sources, is listed as
-  untested and makes the check red.
-- If nothing that goes into the parsers changed, nothing is tested and the check is green.
+- A change that leaves nothing to test, one that is only in broken sources for instance, is listed as untested and
+  makes the check red.
+- A removed source is judged by what it was on `master`, whether its file is deleted or it is taken out of a file
+  that stays. Already marked `@Broken`, it is let go without a test. Not marked, it is tested as `master` has it,
+  and the check stays green only if its site is shown to be gone: its name no longer resolves, the page of its
+  list is not there or is not what the parser reads, or it lists nothing. Removing a source that still works (a
+  duplicate, a mirror) makes the check red, and is for a person to decide. So does a site that only kept the tests
+  away (Cloudflare, a refusal, a time-out, a sign-in), which says nothing either way. A source moved to another
+  file is not a removal; one given another name is, of the old name.
+- If nothing that goes into the parsers changed, nothing is tested. The check is green when only the documentation
+  changed, and red for anything else (the tests or the workflows, for instance).
 
 What a source "builds on" is its own file and the files of its base classes. A change in one source's file that
 another source happens to use is tested through the first one only.
@@ -53,6 +77,10 @@ To see which sources a branch changes without opening a pull request:
 The sources that changed themselves are the ones the pull request will test. The samples for shared files are
 picked by the commit, so the pull request's own may be other sources.
 
+The removed sources to test are in `build/parsersTests/removed.txt`. The pull request's check runs the `list`,
+`details` and `link` tests for them in a checkout of `master`, and `summarizeParserTests` expects the results as
+JUnit XML in `build/parsersTests/removed/`.
+
 ## Why somebody has to read it
 
 The tests tell that a parser works. They cannot tell what else it does: a parser is code that runs inside the app,
@@ -63,7 +91,13 @@ and never a reason to merge code nobody has read.
 
 Things to look for besides the parser itself: anything outside `src/main/kotlin/.../parsers/site/`. The build,
 the tests, `.github/` and `src/contract` are what make the checks mean something, and a pull request that changes
-them can rewrite the check it has to pass.
+them can rewrite the check it has to pass. The check fails such a change in its first step, before any source of
+the pull request has run (the tests run them, and a source could rewrite what comes after). But it is the pull
+request's own copy of the check that runs, and a pull request that edits the workflow or the build can make it
+say green. Those files are owned in `.github/CODEOWNERS`, which GitHub reads from `master`: with the ruleset
+below, a pull request that changes anything outside the sources and the documentation waits for a code owner's
+approval, whatever its checks say. It can change `.github/CODEOWNERS` too, but not whose approval it needs
+itself.
 
 ## What the workflows are allowed
 
@@ -88,6 +122,15 @@ In the repository settings on GitHub:
 2. **Rules → Rulesets → New branch ruleset**, for the default branch, enforcement *Active*:
    - *Require status checks to pass*, and add `Parser tests` and `Parsers bundle` (they can be typed in before
      they have ever run), with *GitHub Actions* as their source where the page asks for one.
+   - *Require a pull request before merging*, with *Required approvals* at 0, and *Require review from Code
+     Owners* and *Dismiss stale pull request approvals when new commits are pushed* ticked. A pull request that
+     changes only sources and documentation then needs no approval, and one that changes anything else waits for
+     a code owner's (see `.github/CODEOWNERS`) even when its checks are green. An approval given before the last
+     push no longer counts: what was pushed after it has not been read.
+
+   Then check that GitHub took the owners: `https://api.github.com/repos/Kotatsu-Redo/kotatsu-parsers-redo/codeowners/errors`
+   should list no errors. An owner without write access to the repository is dropped without a word, and then
+   nothing waits for anyone.
    - Bypass list: *Repository admin*, so that a maintainer can still merge by hand when a check is red for a
      reason that is not the pull request's, and push to `master` directly.
 

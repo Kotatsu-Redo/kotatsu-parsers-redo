@@ -91,9 +91,9 @@ jobs:
             echo "::notice::The code of the sources is the same as in the last publication, so nothing is published: every app would only download the same parsers again. Anything else this commit changed goes out with the next publication."
           fi
 
-      - name: Check that every source has its parser
+      - name: Check that every source has its parser and text helpers pass
         if: steps.changed.outputs.changed == 'true'
-        run: ./gradlew test --tests '*ParsersBundleTest'
+        run: ./gradlew test --tests '*ParsersBundleTest' --tests '*TextChaptersTest'
 
   # For a run that somebody other than the owner started. The environment is what makes it wait: it has
   # required reviewers, and nothing here goes on until one of them has approved it from the page of the run.

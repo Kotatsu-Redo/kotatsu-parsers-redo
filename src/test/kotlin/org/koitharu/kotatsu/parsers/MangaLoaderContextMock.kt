@@ -60,6 +60,10 @@ internal object MangaLoaderContextMock : MangaLoaderContext() {
 		return SourceConfigMock()
 	}
 
+	override fun requestCloudflareVerification(parser: MangaParser, url: String): Nothing {
+		throw CloudFlareProtectedException(url = url, headers = parser.getRequestHeaders())
+	}
+
 	override fun getDefaultUserAgent(): String = UserAgents.FIREFOX_MOBILE
 
 	override fun redrawImageResponse(response: Response, redraw: (Bitmap) -> Bitmap): Response {

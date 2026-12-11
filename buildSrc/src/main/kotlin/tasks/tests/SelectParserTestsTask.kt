@@ -19,6 +19,10 @@ private const val TRIGGER_LIMIT = 5
 private val COMMIT_NAME = Regex("[0-9A-Za-z._/~^-]{1,200}")
 private val DECLARED_SOURCE = Regex("""@MangaSourceParser\(\s*"([A-Z0-9_]+)"""")
 private val BROKEN_ANNOTATION = Regex("""^@Broken(?:$|[(\s])""")
+private val PACKAGE_DECLARATION = Regex("""(?m)^\s*package\s+([A-Za-z0-9_.]+)""")
+private val TOP_LEVEL_TYPE = Regex(
+	"""(?m)^(?:(?:public|internal|sealed|abstract|open|final|data|value|enum|annotation|inline)\s+)*(?:class|object|interface)\s+([A-Za-z_][A-Za-z0-9_]*)""",
+)
 
 /**
  * Decides which sources the live tests are run for: the ones a pull request changes ([comparedWith]) or, when that
@@ -331,8 +335,11 @@ abstract class SelectParserTestsTask : DefaultTask() {
 			} else if (file.startsWith(SITE_DIR) && file !in ownFiles) {
 				// Code in the site directory that no source is made of, and that sources may use: a helper
 				val dir = file.substringBeforeLast('/', "") + "/"
-				val near = liveSources.filter { source ->
-					source.ownFile.startsWith(dir) || source.superFiles.any { it.startsWith(dir) }
+				val referencing = findHelperUsers(file, liveSources, File(projectPath.get()))
+				val near = referencing.ifEmpty {
+					liveSources.filter { source ->
+						source.ownFile.startsWith(dir) || source.superFiles.any { it.startsWith(dir) }
+					}
 				}
 				if (near.isEmpty()) {
 					// Nothing says who uses it, so anyone may
@@ -409,6 +416,37 @@ abstract class SelectParserTestsTask : DefaultTask() {
 			removedBroken = removedBroken.toList(),
 			removedLive = removedLive.toList(),
 		)
+	}
+
+	/**
+	 * Live sources whose own file or base classes reference a top-level type declared in [helperFile], either from the
+	 * same package or via an explicit import. Keeps helpers in shared folders such as `site/all/` (e.g. `EpubReader`)
+	 * testing the parsers that actually use them instead of unrelated sources in the same directory.
+	 */
+	private fun findHelperUsers(helperFile: String, liveSources: List<SourceEntry>, project: File): List<SourceEntry> {
+		if (!helperFile.endsWith(".kt")) return emptyList()
+		val helper = File(project, helperFile).takeIf { it.isFile } ?: return emptyList()
+		val helperText = helper.readText()
+		val symbols = TOP_LEVEL_TYPE.findAll(helperText).map { it.groupValues[1] }.distinct().toList()
+		if (symbols.isEmpty()) return emptyList()
+		val helperPkg = PACKAGE_DECLARATION.find(helperText)?.groupValues?.get(1)
+		val helperDir = helperFile.substringBeforeLast('/', "") + "/"
+		val symbolRegex = Regex("""\b(?:${symbols.joinToString("|", transform = Regex::escape)})\b""")
+		val importRegex = helperPkg?.let { pkg ->
+			Regex("""(?m)^\s*import\s+${Regex.escape(pkg)}\.(?:\*|(?:${symbols.joinToString("|", transform = Regex::escape)}))\b""")
+		}
+		val fileCache = HashMap<String, Boolean>()
+		fun usesHelper(path: String): Boolean = fileCache.getOrPut(path) {
+			if (path == helperFile || !path.endsWith(".kt")) return@getOrPut false
+			val target = File(project, path).takeIf { it.isFile } ?: return@getOrPut false
+			val text = target.readText()
+			if (!symbolRegex.containsMatchIn(text)) return@getOrPut false
+			val sameDir = path.substringBeforeLast('/', "") + "/" == helperDir
+			sameDir || (importRegex != null && importRegex.containsMatchIn(text))
+		}
+		return liveSources.filter { source ->
+			usesHelper(source.ownFile) || source.superFiles.any(::usesHelper)
+		}
 	}
 
 	/**

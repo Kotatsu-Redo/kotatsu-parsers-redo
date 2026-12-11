@@ -91,6 +91,7 @@ abstract class SummarizeParserTestsTask : DefaultTask() {
 		PASSED("passed"),
 		NOTED("passed, with small failures"),
 		CLOUDFLARE("Cloudflare"),
+		AUTH_REQUIRED("sign-in required"),
 		FAILED("failed"),
 		NOT_RUN("not run"),
 	}
@@ -236,7 +237,12 @@ abstract class SummarizeParserTestsTask : DefaultTask() {
 		if (hard.isEmpty()) {
 			return Result.NOTED to describeAll(small)
 		}
-		return (if (hard.all(::isCloudflare)) Result.CLOUDFLARE else Result.FAILED) to describeAll(hard + small)
+		val kind = when {
+			hard.all(::isCloudflare) -> Result.CLOUDFLARE
+			hard.all(::isAuthRequired) -> Result.AUTH_REQUIRED
+			else -> Result.FAILED
+		}
+		return kind to describeAll(hard + small)
 	}
 
 	/** A failure that leaves the source working for whoever reads with it, see [MINOR_TESTS] and [MINOR_FAILURES]. */
@@ -290,6 +296,11 @@ abstract class SummarizeParserTestsTask : DefaultTask() {
 	private fun isCloudflare(case: TestCase): Boolean {
 		val failure = checkNotNull(case.failure)
 		return listOf(failure.type, failure.message, failure.text).any { it.contains("CloudFlareProtectedException") }
+	}
+
+	private fun isAuthRequired(case: TestCase): Boolean {
+		val failure = checkNotNull(case.failure)
+		return listOf(failure.type, failure.message, failure.text).any { it.contains("AuthRequiredException") }
 	}
 
 	private fun describeAll(failed: List<TestCase>): String {

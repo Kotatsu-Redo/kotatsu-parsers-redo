@@ -196,10 +196,20 @@ internal class MangaParserFeaturesTest {
 				val pages = parser.getPages(chapter)
 				check(pages.isNotEmpty()) { "no pages" }
 				check(pages.isDistinctBy { it.id }) { "duplicate page ids" }
-				for (page in pages.spread(3)) {
-					val url = parser.getPageUrl(page)
-					check(url.isUrlAbsolute()) { "page url is not absolute: $url" }
-					checkImage(url, source)
+				if (source.contentType == ContentType.NOVEL || source.contentType == ContentType.BOOK) {
+					check(pages.size == 1) { "text source must return 1 page, got ${pages.size}" }
+					val url = parser.getPageUrl(pages.single())
+					val prefix = "data:text/html;charset=utf-8;base64,"
+					check(url.startsWith(prefix)) { "page url of a text source is not an html data url" }
+					val html = String(context.decodeBase64(url.removePrefix(prefix)), Charsets.UTF_8)
+					check(html.isNotBlank()) { "chapter html is blank" }
+					check(org.jsoup.Jsoup.parse(html).text().isNotBlank()) { "chapter html has no text" }
+				} else {
+					for (page in pages.spread(3)) {
+						val url = parser.getPageUrl(page)
+						check(url.isUrlAbsolute()) { "page url is not absolute: $url" }
+						checkImage(url, source)
+					}
 				}
 			}
 		}
