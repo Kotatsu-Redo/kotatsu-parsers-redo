@@ -8,7 +8,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -35,7 +34,6 @@ import org.koitharu.kotatsu.parsers.model.MangaState
 import org.koitharu.kotatsu.parsers.model.MangaTag
 import org.koitharu.kotatsu.parsers.model.RATING_UNKNOWN
 import org.koitharu.kotatsu.parsers.model.SortOrder
-import org.koitharu.kotatsu.parsers.network.OkHttpWebClient
 import org.koitharu.kotatsu.parsers.network.WebClient
 import org.koitharu.kotatsu.parsers.util.LinkResolver
 import org.koitharu.kotatsu.parsers.util.await
@@ -51,7 +49,6 @@ import java.util.EnumSet
 import java.util.Locale
 import java.util.TimeZone
 
-private const val DOMAIN = "mangaball.com"
 private const val PAGE_SIZE = 24
 
 internal abstract class MangaBallParser(
@@ -60,17 +57,15 @@ internal abstract class MangaBallParser(
 	private val siteLanguages: Set<String>,
 ) : PagedMangaParser(context, source, pageSize = PAGE_SIZE), Interceptor {
 
-	override val configKeyDomain = ConfigKey.Domain(DOMAIN)
+	override val configKeyDomain = ConfigKey.Domain("mangaball.net", "mangaball.com")
 
 	private val showSuspiciousContentKey = ConfigKey.ShowSuspiciousContent(false)
 
-	private val httpClient: OkHttpClient by lazy {
-		context.httpClient.newBuilder()
-			.addInterceptor(this)
-			.build()
-	}
+	private val baseUrl: String
+		get() = "https://$domain"
 
-	private val client: WebClient by lazy { OkHttpWebClient(httpClient, source) }
+	private val apiUrl: String
+		get() = "$baseUrl/api/v1"
 
 	private val tagsCache = suspendLazy(initializer = ::loadTags)
 
@@ -125,7 +120,7 @@ internal abstract class MangaBallParser(
 	)
 
 	private suspend fun loadTags(): Set<MangaTag> {
-		val data = client.httpGet("$API_URL/tag/get-grouped", getApiHeaders()).parseJson().getJSONObject("data")
+		val data = webClient.httpGet("$apiUrl/tag/get-grouped", getApiHeaders()).parseJson().getJSONObject("data")
 		val result = LinkedHashSet<MangaTag>()
 		for (group in data.keys()) {
 			result += data.optJSONArray(group).toMangaTags()
@@ -138,10 +133,11 @@ internal abstract class MangaBallParser(
 		if (query.startsWith("http://") || query.startsWith("https://")) {
 			return if (page == 1) resolveSearchUrl(query) else emptyList()
 		}
-		val url = "$API_URL/title/search-advanced".toHttpUrl().newBuilder().apply {
+		val url = "$apiUrl/title/search-advanced".toHttpUrl().newBuilder().apply {
 			addQueryParameter("page", page.toString())
 			addQueryParameter("limit", PAGE_SIZE.toString())
 			addQueryParameter("adult_mode", if (config[showSuspiciousContentKey]) "all" else "no_18")
+			addQueryParameter("chapterLanguage", siteLanguages.joinToString(","))
 			query.nullIfEmpty()?.let { addQueryParameter("keyword", it) }
 			if (filter.tags.isNotEmpty()) {
 				addQueryParameter("included_tags", filter.tags.joinToString(",") { it.key })
@@ -164,7 +160,7 @@ internal abstract class MangaBallParser(
 				addQueryParameter("sort_order", sortOrder)
 			}
 		}.build()
-		val data = client.httpGet(url, getApiHeaders()).parseJson().optJSONArray("data") ?: return emptyList()
+		val data = webClient.httpGet(url, getApiHeaders()).parseJson().optJSONArray("data") ?: return emptyList()
 		return List(data.length()) { i ->
 			data.optJSONObject(i)?.let(::parseManga)
 		}.filterNotNull()
@@ -182,8 +178,8 @@ internal abstract class MangaBallParser(
 	}
 
 	private suspend fun getTitle(idOrSlug: String): JSONObject {
-		val url = "$API_URL/title/detail/$idOrSlug"
-		return client.httpGet(url, getApiHeaders()).parseJson().optJSONObject("data")
+		val url = "$apiUrl/title/detail/$idOrSlug"
+		return webClient.httpGet(url, getApiHeaders()).parseJson().optJSONObject("data")
 			?: throw NotFoundException("Title not found", url)
 	}
 
@@ -208,7 +204,7 @@ internal abstract class MangaBallParser(
 
 	private suspend fun getChapters(titleId: String): List<MangaChapter> {
 		val json = httpPostJson(
-			"$API_URL/chapter/chapter-listing-by-title-id",
+			"$apiUrl/chapter/chapter-listing-by-title-id",
 			JSONObject().put("title_id", titleId),
 		)
 		val data = json.optJSONArray("data") ?: return emptyList()
@@ -338,19 +334,23 @@ internal abstract class MangaBallParser(
 	}
 
 	private suspend fun getChapterDetail(chapterId: String): JSONObject {
-		val url = "$API_URL/chapter-detail".toHttpUrl().newBuilder()
+		val url = "$apiUrl/chapter-detail".toHttpUrl().newBuilder()
 			.addQueryParameter("chapter_id", chapterId)
 			.build()
-		return client.httpGet(url, getApiHeaders()).parseJson()
+		return webClient.httpGet(url, getApiHeaders()).parseJson()
 			.optJSONObject("data")
 			?.optJSONObject("chapter")
 			?: throw NotFoundException("Chapter not found", url.toString())
 	}
 
-	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? = resolveMangaFromUrl(link)
+	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? =
+		resolveMangaFromUrl(link, requireTranslatedLanguage = true)
 
-	private suspend fun resolveMangaFromUrl(link: HttpUrl): Manga? {
-		if (link.host != domain && link.host != "www.$domain" && link.host != LEGACY_DOMAIN) {
+	private suspend fun resolveMangaFromUrl(
+		link: HttpUrl,
+		requireTranslatedLanguage: Boolean = false,
+	): Manga? {
+		if (link.host != domain && link.host != "www.$domain" && link.host != LEGACY_DOMAIN && link.host != "www.$LEGACY_DOMAIN") {
 			return null
 		}
 		val idOrSlug = when (link.pathSegments.firstOrNull()) {
@@ -363,6 +363,12 @@ internal abstract class MangaBallParser(
 		}?.nullIfEmpty() ?: return null
 		// Old mangaball.net links carry "<name>-<ObjectId>"; the id is the reliable key.
 		val data = getTitle(titleIdFromUrl(idOrSlug) ?: idOrSlug)
+		if (requireTranslatedLanguage) {
+			val availableLanguages = data.optJSONArray("availableTranslatedLanguages").toStringSet()
+			if (availableLanguages.isNotEmpty() && availableLanguages.none { it in siteLanguages }) {
+				return null
+			}
+		}
 		val manga = parseManga(data) ?: return null
 		val titleId = data.getTitleId() ?: return null
 		return parseDetails(manga, data, titleId, getChapters(titleId))
@@ -382,10 +388,10 @@ internal abstract class MangaBallParser(
 			.url(url)
 			.post(body.toString().toByteArray().toRequestBody(JSON_MEDIA_TYPE))
 			.headers(getApiHeaders())
-			.header("Origin", BASE_URL)
+			.header("Origin", baseUrl)
 			.tag(MangaSource::class.java, source)
 			.build()
-		val response = httpClient.newCall(request).await()
+		val response = context.httpClient.newCall(request).await()
 		if (!response.isSuccessful) {
 			response.close()
 			throw HttpStatusException(response.message, response.code, url)
@@ -400,7 +406,7 @@ internal abstract class MangaBallParser(
 		) {
 			return chain.proceed(
 				request.newBuilder()
-					.header("Referer", "$BASE_URL/")
+					.header("Referer", "$baseUrl/")
 					.build(),
 			)
 		}
@@ -444,11 +450,15 @@ internal abstract class MangaBallParser(
 		null
 	}
 
-	private fun getMangaUrl(titleId: String): String = "$BASE_URL/title-detail/$titleId"
+	private fun getMangaUrl(titleId: String): String = if (source.locale.isNotEmpty()) {
+		"$baseUrl/title-detail/$titleId?lang=${source.locale}"
+	} else {
+		"$baseUrl/title-detail/$titleId"
+	}
 
 	private fun getApiHeaders(): Headers = getRequestHeaders().newBuilder()
 		.set("Accept", "application/json")
-		.set("Referer", "$BASE_URL/")
+		.set("Referer", "$baseUrl/")
 		.build()
 
 	/**
@@ -554,9 +564,7 @@ internal abstract class MangaBallParser(
 
 	companion object {
 
-		private const val BASE_URL = "https://$DOMAIN"
-		private const val API_URL = "$BASE_URL/api/v1"
-		private const val LEGACY_DOMAIN = "mangaball.net"
+		private const val LEGACY_DOMAIN = "mangaball.com"
 		private const val PAGE_HOST_SUFFIX = ".poke-black-and-white.net"
 		private const val COVER_BASE_URL = "https://bulbasaur$PAGE_HOST_SUFFIX/covers"
 		private val JSON_MEDIA_TYPE = "application/json".toMediaType()
