@@ -259,8 +259,12 @@ internal class FlameComics(context: MangaLoaderContext) :
 			)
 		}.sortedWith(
 			compareBy<OrderedChapter> { it.number ?: Float.POSITIVE_INFINITY }
+				.thenByDescending { chapter ->
+					if (chapter.number != null && chapter.number > 0f) chapter.chapter.uploadDate else Long.MIN_VALUE
+				}
 				.thenBy { it.sourceIndex },
-		).map { it.chapter }
+		).distinctBy { it.distinctKey() }
+			.map { it.chapter }
 		return parseManga(json).copy(chapters = orderedChapters)
 	}
 
@@ -352,6 +356,15 @@ internal class FlameComics(context: MangaLoaderContext) :
 		val sourceIndex: Int,
 		val chapter: MangaChapter,
 	)
+
+	private fun OrderedChapter.distinctKey(): Any {
+		val number = this.number?.takeIf { it > 0f } ?: return chapter.id
+		return if (chapter.volume > 0) {
+			Triple(chapter.branch, chapter.volume, number)
+		} else {
+			chapter.branch to number
+		}
+	}
 
 	private data class CatalogEntry(
 		val manga: Manga,

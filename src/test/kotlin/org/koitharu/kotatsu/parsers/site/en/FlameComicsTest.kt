@@ -299,7 +299,7 @@ internal class FlameComicsTest {
 	}
 
 	@Test
-	fun detailsReadTagsFromDetailPayloadAndKeepAuthorArrays() = runTest {
+	fun detailsReadMetadataAndKeepNewestDuplicateChapterNumber() = runTest {
 		val detail = JSONObject()
 			.put("series_id", 1)
 			.put("title", "Detail Manga")
@@ -314,10 +314,17 @@ internal class FlameComicsTest {
 				JSONObject()
 					.put("chapter_id", 11)
 					.put("chapter", "2.00")
+					.put("title", "Chapter 2 older upload")
+					.put("token", "chapter-two-older")
+					.put("release_date", 1_700_000_100L),
+			)
+			.put(
+				JSONObject()
+					.put("chapter_id", 12)
+					.put("chapter", "2.00")
 					.put("title", "Chapter 2")
-					.put("token", "chapter-two")
-					.put("release_date", 1_700_000_100L)
-					.put("language", "English"),
+					.put("token", "chapter-two-latest")
+					.put("release_date", 1_700_000_200L),
 			)
 			.put(
 				JSONObject()
@@ -349,6 +356,7 @@ internal class FlameComicsTest {
 		assertEquals(MangaState.UPCOMING, details.state)
 		assertEquals(listOf("Chapter 1", "Chapter 2"), details.chapters?.map { it.title })
 		assertEquals(listOf(1f, 2f), details.chapters?.map { it.number })
+		assertEquals("1?chapter-two-latest", details.chapters?.lastOrNull()?.url)
 	}
 
 	private fun series(
