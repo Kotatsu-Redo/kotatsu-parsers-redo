@@ -39,7 +39,7 @@ import java.util.TimeZone
 internal class RimuScans(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.RIMUSCANS, pageSize = 24) {
 
-	override val configKeyDomain = ConfigKey.Domain("rimuscan.fr")
+	override val configKeyDomain = ConfigKey.Domain("rimucomics.com")
 
 	// The site's own default sort, "updated", is left out: it orders by a timestamp the site rewrites
 	// all the time (unrelated to chapter releases), so its pages overlap and skip titles.
