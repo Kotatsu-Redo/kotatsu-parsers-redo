@@ -39,6 +39,9 @@ import java.util.EnumSet
  *  - `GET /wp/chapitre/{slug}/{chap}`   the pages of one chapter.
  *
  * The enum id is kept as MANGASORIGINES so existing users keep their saved source and library.
+ * For the same reason manga and chapter urls keep the `/oeuvre/{slug}/` form of the old site:
+ * ids are derived from them, so favourites and reading history saved before the move still match.
+ * Only [Manga.publicUrl] points at the new `/manga/{slug}/` pages.
  */
 @MangaSourceParser("MANGASORIGINES", "MangasOrigines (Mangas Kaï)", "fr")
 internal class MangasOrigines(context: MangaLoaderContext) :
@@ -216,13 +219,13 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 				}
 			}
 			val rating = row.optDouble(F_RATING, 0.0)
-			val url = "/manga/$slug/"
+			val url = "/oeuvre/$slug/"
 			val manga = Manga(
 				id = generateUid(url),
 				title = title,
 				altTitles = emptySet(),
 				url = url,
-				publicUrl = url.toAbsoluteUrl(domain),
+				publicUrl = "/manga/$slug/".toAbsoluteUrl(domain),
 				rating = if (rating > 0) (rating / 5.0).toFloat().coerceIn(0f, 1f) else RATING_UNKNOWN,
 				contentRating = null,
 				coverUrl = resolveImageUrl(row.optString(F_COVER), imageBase),
@@ -246,8 +249,7 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 	}
 
 	override suspend fun getDetails(manga: Manga): Manga {
-		// Also accepts the "/oeuvre/{slug}/" urls saved from the old mangas-origines.fr site.
-		val slug = manga.url.trim('/').substringAfterLast('/')
+		val slug = pathSegments(manga.url).lastOrNull().orEmpty()
 		val json = webClient.httpGet("https://$domain/wp/fiche/$slug").parseJson().getJSONObject("s")
 
 		val genres = json.optJSONArray("genres")
@@ -297,7 +299,8 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 			val chapter = chapters.optJSONObject(i) ?: continue
 			val chapterSlug = chapter.getStringOrNull("slug")?.takeIf { it.isNotEmpty() } ?: continue
 			if (!seen.add(chapterSlug)) continue
-			val url = "/manga/$slug/$chapterSlug/"
+			// Same path as on the old site, whose chapter ids were built from it.
+			val url = "/oeuvre/$slug/$chapterSlug/"
 			val name = chapter.getStringOrNull("nom")?.takeIf { it.isNotBlank() }
 			val subtitle = chapter.getStringOrNull("ext")?.takeIf { it.isNotBlank() }
 			result.add(
@@ -321,8 +324,8 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 	}
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-		val path = chapter.url.trim('/').split('/')
-		val chapterSlug = path.last()
+		val path = pathSegments(chapter.url)
+		val chapterSlug = path.lastOrNull().orEmpty()
 		val slug = path.getOrNull(path.size - 2).orEmpty()
 		val apiUrl = "https://$domain/wp/chapitre/$slug/$chapterSlug"
 		val json = webClient.httpGet(apiUrl).parseJson()
@@ -347,6 +350,13 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 	}
 
 	// --- helpers ---
+
+	/**
+	 * Path segments of a manga or chapter url, without query or fragment: chapter urls saved by
+	 * the old Madara parser end with `?style=list`.
+	 */
+	private fun pathSegments(url: String): List<String> = url.substringBefore('#').substringBefore('?')
+		.split('/').filter { it.isNotEmpty() }
 
 	/** Absolute urls and site-relative paths are used as is; bare paths hang off the image base. */
 	private fun resolveImageUrl(path: String?, imageBase: String): String? = when {
