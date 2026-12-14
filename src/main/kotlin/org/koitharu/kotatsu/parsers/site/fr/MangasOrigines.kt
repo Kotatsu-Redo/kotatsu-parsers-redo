@@ -9,7 +9,7 @@ import org.json.JSONObject
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
-import org.koitharu.kotatsu.parsers.core.SinglePageMangaParser
+import org.koitharu.kotatsu.parsers.core.PagedMangaParser
 import org.koitharu.kotatsu.parsers.exception.ParseException
 import org.koitharu.kotatsu.parsers.model.ContentType
 import org.koitharu.kotatsu.parsers.model.Manga
@@ -45,7 +45,7 @@ import java.util.EnumSet
  */
 @MangaSourceParser("MANGASORIGINES", "MangasOrigines (Mangas Kaï)", "fr")
 internal class MangasOrigines(context: MangaLoaderContext) :
-	SinglePageMangaParser(context, MangaParserSource.MANGASORIGINES) {
+	PagedMangaParser(context, MangaParserSource.MANGASORIGINES, pageSize = 60) {
 
 	override val configKeyDomain = ConfigKey.Domain("mangaskai.com")
 
@@ -141,7 +141,8 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 		),
 	)
 
-	override suspend fun getList(order: SortOrder, filter: MangaListFilter): List<Manga> {
+	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
+		if (page < 1) return emptyList()
 		var list = loadCatalogue().entries
 
 		if (!filter.query.isNullOrEmpty()) {
@@ -170,7 +171,9 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 			SortOrder.ALPHABETICAL_DESC -> list.sortedByDescending { it.manga.title.lowercase(sourceLocale) }
 			else -> list
 		}
-		return sorted.map { it.manga }
+		val from = (page - 1) * pageSize
+		if (from >= sorted.size) return emptyList()
+		return sorted.subList(from, minOf(from + pageSize, sorted.size)).map { it.manga }
 	}
 
 	private suspend fun loadCatalogue(): Catalogue = catalogueMutex.withLock {
