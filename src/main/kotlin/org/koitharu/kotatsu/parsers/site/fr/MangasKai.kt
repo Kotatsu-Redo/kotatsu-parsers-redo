@@ -83,7 +83,8 @@ internal class MangasKai(context: MangaLoaderContext) :
 			SortOrder.ALPHABETICAL -> entries.sortedBy { it.searchTitle }
 			else -> entries.sortedByDescending { it.updated }
 		}
-		val from = (page - 1) * pageSize
+		val firstPage = if (query != null) searchPaginator.firstPage else paginator.firstPage
+		val from = (page - firstPage) * pageSize
 		if (from >= entries.size) {
 			return emptyList()
 		}
@@ -290,13 +291,15 @@ internal class MangasKai(context: MangaLoaderContext) :
 		.add("Accept", "application/json, */*")
 		.build()
 
-	private fun String.normalizeForSearch(): String =
-		Normalizer.normalize(this, Normalizer.Form.NFD)
-			.replace(Regex("\\p{Mn}+"), "")
-			.lowercase()
-			.trim()
-
 	private companion object {
 		const val CATALOGUE_TTL_MS = 10 * 60 * 1000L
 	}
 }
+
+private val DIACRITICS_REGEX = Regex("\\p{Mn}+")
+
+private fun String.normalizeForSearch(): String =
+	Normalizer.normalize(this, Normalizer.Form.NFD)
+		.replace(DIACRITICS_REGEX, "")
+		.lowercase()
+		.trim()
