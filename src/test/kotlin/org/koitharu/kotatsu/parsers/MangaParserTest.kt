@@ -5,6 +5,7 @@ import okhttp3.HttpUrl
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.params.ParameterizedTest
+import org.koitharu.kotatsu.parsers.core.MangaParserWrapper
 import org.koitharu.kotatsu.parsers.core.PagedMangaParser
 import org.koitharu.kotatsu.parsers.core.SinglePageMangaParser
 import org.koitharu.kotatsu.parsers.model.*
@@ -36,15 +37,17 @@ internal class MangaParserTest {
 	@MangaSources
 	fun pagination(source: MangaParserSource) = runTest(timeout = timeout) {
 		val parser = context.newParserInstance(source)
-		if (parser is SinglePageMangaParser) {
+		// The bundle wraps parsers to add dispatching and headers, so inspect the implementation type, not the wrapper.
+		val implementation = (parser as? MangaParserWrapper)?.delegate ?: parser
+		if (implementation is SinglePageMangaParser) {
 			return@runTest
 		}
 		val page1 = parser.getList(MangaSearchQuery.EMPTY)
 		val page2 =
 			parser.getList(MangaSearchQuery.Builder().offset(page1.size).build())
-		if (parser is PagedMangaParser) {
-			assert(parser.pageSize >= page1.size) {
-				"Page size is ${page1.size} but ${parser.pageSize} expected"
+		if (implementation is PagedMangaParser) {
+			assert(implementation.pageSize >= page1.size) {
+				"Page size is ${page1.size} but ${implementation.pageSize} expected"
 			}
 		}
 		assert(page1.isNotEmpty()) { "Page 1 is empty" }
@@ -161,22 +164,28 @@ internal class MangaParserTest {
 
 		val manga = list.random()
 		parser.getDetails(manga).apply {
-			assert(!chapters.isNullOrEmpty()) { "Chapters are null or empty" }
 			assert(publicUrl.isUrlAbsolute()) { "Manga public url is not absolute: '$publicUrl'" }
 			// No description is not checked: plenty of manga have none on their site, and the test picks one at random
 			assert(title.startsWith(manga.title)) {
 				"Titles are mismatch: '$title' and '${manga.title}' for $publicUrl"
 			}
 			assert(this.source == source)
-			val c = checkNotNull(chapters)
-			assert(c.isDistinctBy { it.id }) {
-				"Chapters are not distinct by id: ${c.maxDuplicates { it.id }} for $publicUrl"
+			val c = chapters.orEmpty()
+			if (c.isEmpty()) {
+				// Some sites list upcoming works before their first chapter is published.
+				assert(state == MangaState.UPCOMING) {
+					"No chapters for non-upcoming manga at $publicUrl (state=$state)"
+				}
+			} else {
+				assert(c.isDistinctBy { it.id }) {
+					"Chapters are not distinct by id: ${c.maxDuplicates { it.id }} for $publicUrl"
+				}
+				assert(c.isDistinctByNotNull { it.key() }) {
+					val dup = c.mapNotNull { it.key() }.maxDuplicates { it }
+					"Chapters are not distinct by branch/volume/number: $dup for $publicUrl"
+				}
+				assert(c.all { it.source == source })
 			}
-			assert(c.isDistinctByNotNull { it.key() }) {
-				val dup = c.mapNotNull { it.key() }.maxDuplicates { it }
-				"Chapters are not distinct by branch/volume/number: $dup for $publicUrl"
-			}
-			assert(c.all { it.source == source })
 			checkImageRequest(coverUrl, source)
 			largeCoverUrl?.let {
 				checkImageRequest(it, source)
@@ -189,8 +198,9 @@ internal class MangaParserTest {
 	fun pages(source: MangaParserSource) = runTest(timeout = timeout) {
 		val parser = context.newParserInstance(source)
 		val list = parser.getList(MangaSearchQuery.EMPTY)
-		val manga = list.first()
-		val chapter = parser.getDetails(manga).chapters?.firstOrNull() ?: error("Chapter is null at ${manga.publicUrl}")
+		val chapter = list.take(10).firstNotNullOfOrNull { manga ->
+			parser.getDetails(manga).chapters?.firstOrNull()
+		} ?: error("No chapter found among the first ${minOf(list.size, 10)} titles")
 		val pages = parser.getPages(chapter)
 
 		assert(pages.isNotEmpty())

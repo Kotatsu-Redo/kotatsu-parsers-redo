@@ -158,8 +158,14 @@ internal class MangaParserFeaturesTest {
 				val details = parser.getDetails(manga)
 				check(details.id == manga.id && details.url == manga.url) { "id or url changed by getDetails" }
 				check(details.title.isNotBlank()) { "blank title" }
-				val chapters = details.chapters
-				check(!chapters.isNullOrEmpty()) { "no chapters" }
+				val chapters = details.chapters.orEmpty()
+				if (chapters.isEmpty()) {
+					// Live catalogs may contain upcoming works whose site page has no chapters yet.
+					check(details.state == MangaState.UPCOMING) {
+						"no chapters for non-upcoming title (state=${details.state})"
+					}
+					return@check
+				}
 				check(chapters.isDistinctBy { it.id }) { "duplicate chapter ids" }
 				check(chapters.all { it.source == source && it.url.isNotBlank() }) { "chapter with wrong source or blank url" }
 				val numbered = chapters.map { it.number }.filter { it > 0f }

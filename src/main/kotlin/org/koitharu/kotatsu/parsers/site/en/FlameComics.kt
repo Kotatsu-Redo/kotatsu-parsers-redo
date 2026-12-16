@@ -13,6 +13,7 @@ import org.koitharu.kotatsu.parsers.util.*
 import org.koitharu.kotatsu.parsers.util.json.*
 import org.koitharu.kotatsu.parsers.util.suspendlazy.suspendLazy
 import java.util.EnumSet
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 @MangaSourceParser("FLAMECOMICS", "FlameComics", "en")
@@ -20,10 +21,15 @@ internal class FlameComics(context: MangaLoaderContext) :
 	SinglePageMangaParser(context, MangaParserSource.FLAMECOMICS) {
 
 	private val commonPrefix = suspendLazy(initializer = ::fetchCommonPrefix)
-	private val removeSpecialCharsRegex = Regex("[^A-Za-z0-9 ]")
+	private val titleSeparatorRegex = Regex("[^\\p{L}\\p{N}]+")
+
+	override val defaultSortOrder: SortOrder = SortOrder.UPDATED
 
 	override val availableSortOrders: Set<SortOrder> = EnumSet.of(
+		SortOrder.UPDATED,
+		SortOrder.POPULARITY,
 		SortOrder.ALPHABETICAL,
+		SortOrder.ALPHABETICAL_DESC,
 	)
 
 	override val filterCapabilities: MangaListFilterCapabilities
@@ -32,49 +38,54 @@ internal class FlameComics(context: MangaLoaderContext) :
 			isTagsExclusionSupported = true,
 			isSearchSupported = true,
 			isSearchWithFiltersSupported = true,
+			isYearSupported = true,
+			isYearRangeSupported = true,
 		)
 
 	override val configKeyDomain = ConfigKey.Domain("flamecomics.xyz")
 
 	override suspend fun getList(order: SortOrder, filter: MangaListFilter): List<Manga> {
-		val url = urlBuilder()
-			.addPathSegment("_next")
-			.addPathSegment("data")
-			.addPathSegment(commonPrefix.get())
-			.addPathSegment("browse.json")
-			.build()
+		val entries = fetchBrowseSeries().mapJSONNotNull { jo ->
+			val seriesId = jo.getSeriesIdOrNull() ?: return@mapJSONNotNull null
+			val type = jo.getStringOrNull("type").toContentType() ?: return@mapJSONNotNull null
+			if (type == ContentType.NOVEL) return@mapJSONNotNull null
 
-		val json = webClient.httpGet(url).parseJson().getJSONObject("pageProps").getJSONArray("series")
-
-		val allManga = json.mapJSONNotNull { jo ->
-			parseManga(jo).takeIf { it.tags.matches(filter) }
+			val manga = parseManga(jo)
+			val entry = CatalogEntry(
+				manga = manga,
+				seriesId = seriesId,
+				type = type,
+				year = jo.getIntOrDefault("year", YEAR_UNKNOWN),
+				popularityRank = jo.getIntOrDefault("popularityRank", Int.MAX_VALUE),
+			)
+			entry.takeIf { it.matches(filter) }
 		}
+		if (entries.isEmpty()) return emptyList()
 
-		// Filter by search if provided
-		val filteredManga = if (!filter.query.isNullOrEmpty()) {
-			val normalizedQuery = removeSpecialCharsRegex.replace(filter.query.lowercase(), "")
-			allManga.filter { manga ->
-				val titles = mutableListOf(manga.title)
-				titles.addAll(manga.altTitles)
-
-				titles.any { title ->
-					normalizedQuery in removeSpecialCharsRegex.replace(title.lowercase(), "")
-				}
+		return when (order) {
+			SortOrder.UPDATED -> {
+				val latestUpdates = fetchLatestUpdateTimes(entries.mapTo(HashSet(entries.size)) { it.seriesId })
+				entries.sortedWith(
+					compareByDescending<CatalogEntry> { latestUpdates[it.seriesId] ?: 0L }
+						.thenBy { it.manga.title.lowercase(Locale.ROOT) },
+				)
 			}
-		} else {
-			allManga
-		}
 
-		return filteredManga
-			.let { list ->
-				when (order) {
-					SortOrder.ALPHABETICAL -> list.sortedBy { it.title }
-					else -> list
-				}
-			}
+			SortOrder.POPULARITY -> entries.sortedWith(
+				compareBy<CatalogEntry> { it.popularityRank }
+					.thenBy { it.manga.title.lowercase(Locale.ROOT) },
+			)
+
+			SortOrder.ALPHABETICAL_DESC -> entries.sortedByDescending { it.manga.title.lowercase(Locale.ROOT) }
+			else -> entries.sortedBy { it.manga.title.lowercase(Locale.ROOT) }
+		}.map { it.manga }
 	}
 
-	override suspend fun getDetails(manga: Manga): Manga = getDetailsImpl(manga.url.toLong())
+	override suspend fun getDetails(manga: Manga): Manga {
+		val seriesId = manga.url.toLongOrNull()
+			?: throw IllegalArgumentException("Invalid FlameComics series URL: ${manga.url}")
+		return getDetailsImpl(seriesId)
+	}
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val (seriesId, token) = chapter.url.split('?')
@@ -88,28 +99,81 @@ internal class FlameComics(context: MangaLoaderContext) :
 			.addQueryParameter("id", seriesId)
 			.addQueryParameter("token", token)
 			.build()
-		val json = webClient.httpGet(url).parseJson().getJSONObject("pageProps")
+		val images = webClient.httpGet(url).parseJson().getJSONObject("pageProps")
 			.getJSONObject("chapter")
 			.getJSONObject("images")
 			.entries<JSONObject>()
-		return json.map { (i, jo) ->
+			.sortedBy { it.key.toIntOrNull() ?: Int.MAX_VALUE }
+		return images.map { (i, jo) ->
 			MangaPage(
 				id = generateUid("$i|$token"),
 				url = imageUrl(seriesId, token + "/" + jo.getString("name"), 1920),
-				preview = imageUrl(seriesId, token + "/" + jo.getString("name"), 128),
+				preview = imageUrl(seriesId, token + "/" + jo.getString("name"), 384),
 				source = source,
 			)
 		}
 	}
 
 	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
-		val seriesId = link.pathSegments.lastOrNull()?.toLongOrNull() ?: return null
+		if (link.pathSegments.firstOrNull() != "series") return null
+		val seriesId = link.pathSegments.getOrNull(1)?.toLongOrNull() ?: return null
 		return getDetailsImpl(seriesId)
 	}
 
-	override suspend fun getFilterOptions() = MangaListFilterOptions(
-		availableTags = fetchAvailableTags(),
-	)
+	override suspend fun getFilterOptions(): MangaListFilterOptions {
+		val availableTags = ArraySet<MangaTag>()
+		val availableStates = EnumSet.noneOf(MangaState::class.java)
+		val availableContentTypes = EnumSet.noneOf(ContentType::class.java)
+
+		val series = fetchBrowseSeries()
+		for (index in 0 until series.length()) {
+			val jo = series.getJSONObject(index)
+			if (jo.getSeriesIdOrNull() == null) continue
+			val type = jo.getStringOrNull("type").toContentType() ?: continue
+			if (type == ContentType.NOVEL) continue
+
+			jo.getTagNames().mapTo(availableTags) { it.toMangaTag() }
+			availableContentTypes.add(type)
+			jo.getStringOrNull("status").toMangaState()?.let(availableStates::add)
+		}
+
+		return MangaListFilterOptions(
+			availableTags = availableTags,
+			availableStates = availableStates,
+			availableContentTypes = availableContentTypes,
+		)
+	}
+
+	private suspend fun fetchBrowseSeries(): JSONArray = fetchPageProps("browse.json").getJSONArray("series")
+
+	private suspend fun fetchLatestUpdateTimes(allowedSeriesIds: Set<Long>): Map<Long, Long> {
+		val series = fetchPageProps("latest.json").getJSONArray("allSeries")
+		return series.mapJSONNotNull { jo ->
+			// latest.json can contain novel rows or other records that reuse an image-series ID.
+			val rawType = jo.getStringOrNull("type")
+			val type = rawType.toContentType()
+			if (rawType != null && (type == null || type == ContentType.NOVEL)) return@mapJSONNotNull null
+			val seriesId = jo.getSeriesIdOrNull() ?: return@mapJSONNotNull null
+			if (seriesId !in allowedSeriesIds) return@mapJSONNotNull null
+			val chapters = jo.optJSONArray("chapters") ?: return@mapJSONNotNull (seriesId to 0L)
+			var latestRelease = 0L
+			for (index in 0 until chapters.length()) {
+				val releaseDate = chapters.optJSONObject(index)?.getLongOrDefault("release_date", 0L) ?: 0L
+				if (releaseDate > latestRelease) latestRelease = releaseDate
+			}
+			seriesId to latestRelease
+		}.toMap()
+	}
+
+	private suspend fun fetchPageProps(vararg pathSegments: String): JSONObject {
+		val url = urlBuilder()
+			.addPathSegment("_next")
+			.addPathSegment("data")
+			.addPathSegment(commonPrefix.get())
+			.apply { pathSegments.forEach { addPathSegment(it) } }
+			.build()
+		return webClient.httpGet(url).parseJson().getJSONObject("pageProps")
+	}
 
 	private suspend fun fetchCommonPrefix(): String {
 		val raw = webClient.httpGet(urlBuilder().build()).parseRaw()
@@ -117,7 +181,7 @@ internal class FlameComics(context: MangaLoaderContext) :
 		val prefix = raw.findGroupValue(regex)
 		return checkNotNull(prefix) {
 			"Unable to find common prefix in page. Looking for pattern: /_next/static/([^/]+)/_buildManifest\\.js\n" +
-			"Page content sample: ${raw.take(1000)}"
+				"Page content sample: ${raw.take(1000)}"
 		}
 	}
 
@@ -139,73 +203,25 @@ internal class FlameComics(context: MangaLoaderContext) :
 		.build()
 		.toString()
 
-	private suspend fun fetchAvailableTags(): Set<MangaTag> {
-		val url = urlBuilder()
-			.addPathSegment("_next")
-			.addPathSegment("data")
-			.addPathSegment(commonPrefix.get())
-			.addPathSegment("browse.json")
-			.build()
-		return webClient.httpGet(url).parseJson()
-			.getJSONObject("pageProps")
-			.getJSONArray("series")
-			.mapJSONNotNull { it.getStringOrNull("categories") }
-			.flatMapTo(ArraySet()) {
-				JSONArray(it).asTypedList<String>().mapToSet { tagName -> tagName.toMangaTag() }
-			}
-	}
-
 	private fun parseManga(jo: JSONObject): Manga {
-		// Try different possible field names for series ID, including string conversion
-		val seriesId = jo.getLongOrDefault("series_id", -1L).takeIf { it != -1L }
-			?: jo.getLongOrDefault("novel_id", -1L).takeIf { it != -1L }  // Handle novels
-			?: jo.getStringOrNull("series_id")?.toLongOrNull()
-			?: jo.getStringOrNull("novel_id")?.toLongOrNull()  // Handle novels as string
-			?: jo.getLongOrDefault("id", -1L).takeIf { it != -1L }
-			?: jo.getStringOrNull("id")?.toLongOrNull()
-			?: jo.getLongOrDefault("seriesId", -1L).takeIf { it != -1L }
-			?: jo.getStringOrNull("seriesId")?.toLongOrNull()
-			?: jo.getLongOrDefault("series", -1L).takeIf { it != -1L }
-			?: jo.getStringOrNull("series")?.toLongOrNull()
-			?: throw IllegalArgumentException(
-				"No valid series ID found. Available fields: ${jo.keys().asSequence().joinToString()}\n" +
-				"series_id value: ${jo.optString("series_id", "MISSING")}\n" +
-				"novel_id value: ${jo.optString("novel_id", "MISSING")}\n" +
-				"JSON sample: ${jo.toString().take(500)}"
-			)
+		val seriesId = jo.getSeriesIdOrNull()
+			?: throw IllegalArgumentException("Missing series_id in FlameComics record: ${jo.toString().take(300)}")
 		val cover = jo.getStringOrNull("cover")
-		val author = jo.getStringOrNull("author")
+		val title = jo.getStringOrNull("title").orEmpty()
 		return Manga(
 			id = generateUid(seriesId),
-			title = jo.getString("title"),
-			altTitles = jo.getStringOrNull("altTitles")?.let {
-				JSONArray(it).toStringSet()
-			}.orEmpty(),
+			title = title,
+			altTitles = jo.getStringValues("altTitles")
+				.filterNotTo(LinkedHashSet()) { it.equals(title, ignoreCase = true) },
 			url = seriesId.toString(),
 			publicUrl = "https://${domain}/series/$seriesId",
 			rating = RATING_UNKNOWN,
 			contentRating = null,
-			coverUrl = if (cover != null) {
-				imageUrl(seriesId, cover, 384)
-			} else {
-				null
-			},
-			tags = jo.getStringOrNull("categories")?.let {
-				JSONArray(it).asTypedList<String>().mapToSet { tagName -> tagName.toMangaTag() }
-			}.orEmpty(),
-			state = when (jo.getStringOrNull("status")) {
-				"Dropped" -> MangaState.ABANDONED
-				"Completed" -> MangaState.FINISHED
-				"Hiatus" -> MangaState.PAUSED
-				"Ongoing" -> MangaState.ONGOING
-				else -> null
-			},
-			authors = setOfNotNull(author),
-			largeCoverUrl = if (cover != null) {
-				imageUrl(seriesId, cover, 720)
-			} else {
-				null
-			},
+			coverUrl = cover?.let { imageUrl(seriesId, it, 384) },
+			tags = jo.getTagNames().mapTo(LinkedHashSet()) { it.toMangaTag() },
+			state = jo.getStringOrNull("status").toMangaState(),
+			authors = jo.getStringValues("author").toSet(),
+			largeCoverUrl = cover?.let { imageUrl(seriesId, it, 720) },
 			description = jo.getStringOrNull("description"),
 			source = source,
 		)
@@ -220,43 +236,145 @@ internal class FlameComics(context: MangaLoaderContext) :
 			.addPathSegment("$seriesId.json")
 			.addQueryParameter("id", seriesId.toString())
 			.build()
-		val json = webClient.httpGet(url).parseJson().getJSONObject("pageProps")
-		val series = json.getJSONObject("series")
-		val chapters = json.getJSONArray("chapters")
-		return parseManga(series).copy(
-			chapters = chapters.mapJSON { jo ->
-				val chapterId = jo.getLong("chapter_id")
-				val number = jo.getFloatOrDefault("chapter", 0f)
-				MangaChapter(
+		val pageProps = webClient.httpGet(url).parseJson().getJSONObject("pageProps")
+		val json = pageProps.getJSONObject("series")
+		val chapters = pageProps.getJSONArray("chapters")
+		val orderedChapters = chapters.mapJSONIndexed { index, jo ->
+			val number = jo.getFloatOrDefault("chapter", Float.NaN).takeIf { it.isFinite() }
+			val chapterId = jo.getLong("chapter_id")
+			OrderedChapter(
+				number = number,
+				sourceIndex = index,
+				chapter = MangaChapter(
 					id = generateUid(longOf(seriesId.toInt(), chapterId.toInt())),
-					title = jo.getStringOrNull("name"),
-					number = number,
+					title = jo.getStringOrNull("title") ?: jo.getStringOrNull("name"),
+					number = number ?: 0f,
 					volume = 0,
 					url = seriesId.toString() + "?" + jo.getStringOrNull("token").orEmpty(),
 					scanlator = null,
 					uploadDate = TimeUnit.SECONDS.toMillis(jo.getLongOrDefault("release_date", 0L)),
 					branch = jo.getStringOrNull("language"),
 					source = source,
-				)
-			}.reversed(),
-		)
+				),
+			)
+		}.sortedWith(
+			compareBy<OrderedChapter> { it.number ?: Float.POSITIVE_INFINITY }
+				.thenByDescending { chapter ->
+					if (chapter.number != null && chapter.number > 0f) chapter.chapter.uploadDate else Long.MIN_VALUE
+				}
+				.thenBy { it.sourceIndex },
+		).distinctBy { it.distinctKey() }
+			.map { it.chapter }
+		return parseManga(json).copy(chapters = orderedChapters)
+	}
+
+	private fun CatalogEntry.matches(filter: MangaListFilter): Boolean {
+		if (!manga.tags.matches(filter)) return false
+		if (filter.states.isNotEmpty() && manga.state?.let(filter.states::contains) != true) return false
+		if (filter.types.isNotEmpty() && type !in filter.types) return false
+		if (filter.year != YEAR_UNKNOWN && year != filter.year) return false
+		if (filter.yearFrom != YEAR_UNKNOWN && (year == YEAR_UNKNOWN || year < filter.yearFrom)) return false
+		if (filter.yearTo != YEAR_UNKNOWN && (year == YEAR_UNKNOWN || year > filter.yearTo)) return false
+
+		val query = filter.query?.takeIf(String::isNotBlank) ?: return true
+		val normalizedQuery = normalizeTitle(query)
+		if (normalizedQuery.isEmpty()) return true
+		return sequenceOf(manga.title).plus(manga.altTitles.asSequence())
+			.any { normalizedQuery in normalizeTitle(it) }
 	}
 
 	private fun Set<MangaTag>.matches(filter: MangaListFilter): Boolean {
-		if (filter.tags.isNotEmpty() && !containsAll(filter.tags)) {
-			return false
-		}
-		for (tag in filter.tagsExclude) {
-			if (contains(tag)) {
-				return false
-			}
-		}
+		val keys = mapTo(HashSet(size)) { it.key.lowercase(Locale.ROOT).trim() }
+		if (filter.tags.any { it.key.lowercase(Locale.ROOT).trim() !in keys }) return false
+		if (filter.tagsExclude.any { it.key.lowercase(Locale.ROOT).trim() in keys }) return false
 		return true
 	}
 
-	private fun String.toMangaTag() = MangaTag(
-		title = this.toTitleCase(sourceLocale),
-		key = this.lowercase().trim(),
-		source = source,
+	private fun normalizeTitle(value: String): String =
+		titleSeparatorRegex.replace(value.lowercase(Locale.ROOT), " ").trim()
+
+	private fun JSONObject.getSeriesIdOrNull(): Long? =
+		getLongOrDefault("series_id", INVALID_ID).takeUnless { it == INVALID_ID }
+
+	private fun JSONObject.getTagNames(): List<String> =
+		getStringValues("categories").ifEmpty { getStringValues("tags") }
+
+	private fun JSONObject.getStringValues(name: String): List<String> {
+		val raw = opt(name) ?: return emptyList()
+		val values = when (raw) {
+			is JSONArray -> raw.readStringValues()
+			is String -> raw.toJSONArrayOrNull()?.readStringValues() ?: listOf(raw)
+			is Collection<*> -> raw.filterIsInstance<String>()
+			else -> emptyList()
+		}
+		return values.mapNotNull { it.trim().nullIfEmpty() }
+			.distinctBy { it.lowercase(Locale.ROOT) }
+	}
+
+	private fun JSONArray.readStringValues(): List<String> {
+		val result = ArrayList<String>(length())
+		for (index in 0 until length()) {
+			val value = opt(index) as? String ?: continue
+			value.trim().nullIfEmpty()?.let(result::add)
+		}
+		return result
+	}
+
+	private fun String?.toMangaState(): MangaState? = when (this?.trim()?.lowercase(Locale.ROOT)) {
+		"ongoing" -> MangaState.ONGOING
+		"completed" -> MangaState.FINISHED
+		"dropped", "cancelled", "canceled" -> MangaState.ABANDONED
+		"hiatus" -> MangaState.PAUSED
+		"coming soon", "upcoming" -> MangaState.UPCOMING
+		else -> null
+	}
+
+	private fun String?.toContentType(): ContentType? {
+		val normalized = this?.trim()?.lowercase(Locale.ROOT) ?: return null
+		if ("novel" in normalized) return ContentType.NOVEL
+		return when (normalized) {
+			"manga" -> ContentType.MANGA
+			"manhwa" -> ContentType.MANHWA
+			"manhua" -> ContentType.MANHUA
+			"comic", "comics" -> ContentType.COMICS
+			"russian" -> ContentType.OTHER // No Russian-specific Kotatsu content type exists.
+			else -> null
+		}
+	}
+
+	private fun String.toMangaTag(): MangaTag {
+		val key = lowercase(Locale.ROOT).trim()
+		return MangaTag(
+			title = key.toTitleCase(sourceLocale),
+			key = key,
+			source = source,
+		)
+	}
+
+	private data class OrderedChapter(
+		val number: Float?,
+		val sourceIndex: Int,
+		val chapter: MangaChapter,
 	)
+
+	private fun OrderedChapter.distinctKey(): Any {
+		val number = this.number?.takeIf { it > 0f } ?: return chapter.id
+		return if (chapter.volume > 0) {
+			Triple(chapter.branch, chapter.volume, number)
+		} else {
+			chapter.branch to number
+		}
+	}
+
+	private data class CatalogEntry(
+		val manga: Manga,
+		val seriesId: Long,
+		val type: ContentType,
+		val year: Int,
+		val popularityRank: Int,
+	)
+
+	private companion object {
+		const val INVALID_ID = Long.MIN_VALUE
+	}
 }
