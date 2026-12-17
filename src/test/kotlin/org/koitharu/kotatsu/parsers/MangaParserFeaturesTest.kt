@@ -158,8 +158,14 @@ internal class MangaParserFeaturesTest {
 				val details = parser.getDetails(manga)
 				check(details.id == manga.id && details.url == manga.url) { "id or url changed by getDetails" }
 				check(details.title.isNotBlank()) { "blank title" }
-				val chapters = details.chapters
-				check(!chapters.isNullOrEmpty()) { "no chapters" }
+				val chapters = details.chapters.orEmpty()
+				if (chapters.isEmpty()) {
+					// Live catalogs may contain upcoming works whose site page has no chapters yet.
+					check(details.state == MangaState.UPCOMING) {
+						"no chapters for non-upcoming title (state=${details.state})"
+					}
+					return@check
+				}
 				check(chapters.isDistinctBy { it.id }) { "duplicate chapter ids" }
 				check(chapters.all { it.source == source && it.url.isNotBlank() }) { "chapter with wrong source or blank url" }
 				val numbered = chapters.map { it.number }.filter { it > 0f }
@@ -196,10 +202,20 @@ internal class MangaParserFeaturesTest {
 				val pages = parser.getPages(chapter)
 				check(pages.isNotEmpty()) { "no pages" }
 				check(pages.isDistinctBy { it.id }) { "duplicate page ids" }
-				for (page in pages.spread(3)) {
-					val url = parser.getPageUrl(page)
-					check(url.isUrlAbsolute()) { "page url is not absolute: $url" }
-					checkImage(url, source)
+				if (source.contentType == ContentType.NOVEL || source.contentType == ContentType.BOOK) {
+					check(pages.size == 1) { "text source must return 1 page, got ${pages.size}" }
+					val url = parser.getPageUrl(pages.single())
+					val prefix = "data:text/html;charset=utf-8;base64,"
+					check(url.startsWith(prefix)) { "page url of a text source is not an html data url" }
+					val html = String(context.decodeBase64(url.removePrefix(prefix)), Charsets.UTF_8)
+					check(html.isNotBlank()) { "chapter html is blank" }
+					check(org.jsoup.Jsoup.parse(html).text().isNotBlank()) { "chapter html has no text" }
+				} else {
+					for (page in pages.spread(3)) {
+						val url = parser.getPageUrl(page)
+						check(url.isUrlAbsolute()) { "page url is not absolute: $url" }
+						checkImage(url, source)
+					}
 				}
 			}
 		}

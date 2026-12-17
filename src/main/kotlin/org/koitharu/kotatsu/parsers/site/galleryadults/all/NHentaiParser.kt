@@ -11,6 +11,13 @@ import org.koitharu.kotatsu.parsers.site.galleryadults.GalleryAdultsParser
 import org.koitharu.kotatsu.parsers.util.*
 import java.util.*
 
+private const val CHARACTER_TAG_LABEL = "[character] "
+private const val PARODY_TAG_LABEL = "[parody] "
+private const val ARTIST_TAG_LABEL = "[artist] "
+private const val CHARACTER_KEY_PREFIX = "character:"
+private const val PARODY_KEY_PREFIX = "parody:"
+private const val ARTIST_KEY_PREFIX = "artist:"
+
 @MangaSourceParser("NHENTAI", "NHentai.net", type = ContentType.HENTAI)
 internal class NHentaiParser(context: MangaLoaderContext) :
 	GalleryAdultsParser(context, MangaParserSource.NHENTAI, "nhentai.net", 25) {
@@ -150,21 +157,7 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 		val thumbStr = thumbObj?.optString("path")?.nullIfEmpty() ?: item.optString("thumbnail").nullIfEmpty() ?: ""
 		val coverUrl = if (thumbStr.isNotEmpty()) "${thumbServers.random()}/$thumbStr" else ""
 
-		val tagsArr = item.optJSONArray("tags")
-		val authors = mutableSetOf<String>()
-		val tags = mutableSetOf<MangaTag>()
-		if (tagsArr != null) {
-			for (i in 0 until tagsArr.length()) {
-				val tagObj = tagsArr.getJSONObject(i)
-				val type = tagObj.optString("type")
-				val name = tagObj.optString("name")
-				if (type == "artist" || type == "group") {
-					authors.add(name.toTitleCase())
-				} else if (type == "tag" || type == "category" || type == "language") {
-					tags.add(MangaTag(key = name, title = name.toTitleCase(), source = source))
-				}
-			}
-		}
+		val parsedTags = item.parseTags()
 
 		return Manga(
 			id = generateUid(id.toString()),
@@ -175,9 +168,9 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 			rating = RATING_UNKNOWN,
 			contentRating = if (isNsfwSource) ContentRating.ADULT else null,
 			coverUrl = coverUrl,
-			tags = tags,
+			tags = parsedTags.tags,
 			state = MangaState.FINISHED,
-			authors = authors,
+			authors = parsedTags.authors,
 			source = source,
 		)
 	}
@@ -195,30 +188,8 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 		
 		val fullTitle = englishTitle ?: japaneseTitle ?: prettyTitle ?: manga.title
 
-		val tagsArr = item.optJSONArray("tags")
-		val authors = mutableSetOf<String>()
-		val tags = mutableSetOf<MangaTag>()
-		var branch: String? = null
+		val parsedTags = item.parseTags()
 
-		if (tagsArr != null) {
-			for (i in 0 until tagsArr.length()) {
-				val tagObj = tagsArr.getJSONObject(i)
-				val type = tagObj.optString("type")
-				val name = tagObj.optString("name")
-				if (type == "artist" || type == "group") {
-					authors.add(name.toTitleCase())
-				} else if (type == "tag" || type == "category") {
-					tags.add(MangaTag(key = name, title = name.toTitleCase(), source = source))
-				} else if (type == "language") {
-					if (branch == null && name != "translated") {
-						branch = name.toTitleCase()
-					}
-					tags.add(MangaTag(key = name, title = name.toTitleCase(), source = source))
-				}
-			}
-		}
-
-		
 		val thumbObj = item.optJSONObject("thumbnail")
 		val thumbStr = thumbObj?.optString("path")?.nullIfEmpty() ?: item.optString("thumbnail").nullIfEmpty() ?: ""
 		val coverUrl = if (thumbStr.isNotEmpty()) "${thumbServers.random()}/$thumbStr" else manga.coverUrl
@@ -231,15 +202,15 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 			url = manga.url,
 			scanlator = null,
 			uploadDate = item.optLong("upload_date", 0L) * 1000L,
-			branch = branch,
+			branch = parsedTags.branch,
 			source = source,
 		)
 
 		return manga.copy(
 			title = fullTitle,
 			description = fullTitle,
-			tags = tags,
-			authors = authors,
+			tags = parsedTags.tags,
+			authors = parsedTags.authors,
 			coverUrl = coverUrl,
 			chapters = listOf(chapter)
 		)
@@ -293,11 +264,85 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 	override fun parseMangaList(doc: Document): List<Manga> = emptyList()
 	override fun Element.parseTags(): Set<MangaTag> = emptySet()
 
+	/**
+	 * Characters, parodies and artists are kept in the same list as the tags and told apart by `type`. They are
+	 * shown on a title's page but are not offered as filter options; the key carries the type for [buildQuery],
+	 * the title carries a label for the reader. Tags keep their old keys, which the app has already stored.
+	 *
+	 * The app shows the tags in the order they are given, so the typed ones go first. Characters are capitalized
+	 * word by word; parodies and artists are kept as the site spells them.
+	 */
+	private fun JSONObject.parseTags(): ParsedTags {
+		val tags = LinkedHashSet<MangaTag>()
+		val characters = LinkedHashSet<MangaTag>()
+		val parodies = LinkedHashSet<MangaTag>()
+		val artists = LinkedHashSet<MangaTag>()
+		val authors = mutableSetOf<String>()
+		var branch: String? = null
+		val tagsArray = optJSONArray("tags") ?: return ParsedTags(tags, authors, branch)
+		for (i in 0 until tagsArray.length()) {
+			val tagObj = tagsArray.getJSONObject(i)
+			val type = tagObj.optString("type")
+			val name = tagObj.optString("name")
+			val slug = tagObj.optString("slug").ifEmpty { name }
+			when (type) {
+				"artist" -> {
+					authors.add(name.toTitleCase())
+					artists.add(
+						MangaTag(
+							key = ARTIST_KEY_PREFIX + slug,
+							title = ARTIST_TAG_LABEL + name,
+							source = source,
+						),
+					)
+				}
+				"group" -> authors.add(name.toTitleCase())
+				"tag", "category" -> tags.add(MangaTag(key = name, title = name.toTitleCase(), source = source))
+				"language" -> {
+					if (branch == null && name != "translated") {
+						branch = name.toTitleCase()
+					}
+					tags.add(MangaTag(key = name, title = name.toTitleCase(), source = source))
+				}
+				"character" -> characters.add(
+					MangaTag(
+						key = CHARACTER_KEY_PREFIX + slug,
+						title = CHARACTER_TAG_LABEL + name.toWordTitleCase(),
+						source = source,
+					),
+				)
+				"parody" -> parodies.add(
+					MangaTag(
+						key = PARODY_KEY_PREFIX + slug,
+						title = PARODY_TAG_LABEL + name,
+						source = source,
+					),
+				)
+			}
+		}
+		val allTags = LinkedHashSet<MangaTag>(characters.size + parodies.size + artists.size + tags.size)
+		allTags.addAll(characters)
+		allTags.addAll(parodies)
+		allTags.addAll(artists)
+		allTags.addAll(tags)
+		return ParsedTags(allTags, authors, branch)
+	}
+
+	private fun String.toWordTitleCase(): String = split(' ').joinToString(" ") { it.toTitleCase() }
+
 	private fun buildQuery(tags: Collection<MangaTag>, language: Locale?): String {
 		val joiner = StringUtil.StringJoiner(" ")
 		tags.forEach { tag ->
-			joiner.add("tag:\"")
-			joiner.append(tag.key)
+			val key = tag.key
+			val field = when {
+				key.startsWith(CHARACTER_KEY_PREFIX) -> "character"
+				key.startsWith(PARODY_KEY_PREFIX) -> "parody"
+				key.startsWith(ARTIST_KEY_PREFIX) -> "artist"
+				else -> "tag"
+			}
+			val value = if (field == "tag") key else key.substringAfter(':')
+			joiner.add("$field:\"")
+			joiner.append(value)
 			joiner.append("\"")
 		}
 		language?.let { lc ->
@@ -307,4 +352,10 @@ internal class NHentaiParser(context: MangaLoaderContext) :
 		}
 		return joiner.complete()
 	}
+
+	private class ParsedTags(
+		val tags: Set<MangaTag>,
+		val authors: Set<String>,
+		val branch: String?,
+	)
 }

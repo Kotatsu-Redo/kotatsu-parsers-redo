@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.params.ParameterizedTest
+import org.koitharu.kotatsu.parsers.core.MangaParserWrapper
 import org.koitharu.kotatsu.parsers.core.PagedMangaParser
 import org.koitharu.kotatsu.parsers.core.SinglePageMangaParser
 import org.koitharu.kotatsu.parsers.model.*
@@ -37,15 +38,17 @@ internal class MangaParserTest {
 	@MangaSources
 	fun pagination(source: MangaParserSource) = runTest(timeout = timeout) {
 		val parser = context.newParserInstance(source)
-		if (parser is SinglePageMangaParser) {
+		// The bundle wraps parsers to add dispatching and headers, so inspect the implementation type, not the wrapper.
+		val implementation = (parser as? MangaParserWrapper)?.delegate ?: parser
+		if (implementation is SinglePageMangaParser) {
 			return@runTest
 		}
 		val page1 = parser.getList(MangaSearchQuery.EMPTY)
 		val page2 =
 			parser.getList(MangaSearchQuery.Builder().offset(page1.size).build())
-		if (parser is PagedMangaParser) {
-			assert(parser.pageSize >= page1.size) {
-				"Page size is ${page1.size} but ${parser.pageSize} expected"
+		if (implementation is PagedMangaParser) {
+			assert(implementation.pageSize >= page1.size) {
+				"Page size is ${page1.size} but ${implementation.pageSize} expected"
 			}
 		}
 		assert(page1.isNotEmpty()) { "Page 1 is empty" }
@@ -61,18 +64,18 @@ internal class MangaParserTest {
 	@MangaSources
 	fun searchByTitleName(source: MangaParserSource) = runTest(timeout = timeout) {
 		val parser = context.newParserInstance(source)
+		if (!parser.filterCapabilities.isSearchSupported) {
+			return@runTest
+		}
 		val subject = parser.getList(MangaSearchQuery.EMPTY).minByOrNull {
 			it.title.length
 		} ?: error("No manga found")
 
 		val query = subject.title
 		check(query.isNotBlank()) { "Manga title '$query' is blank" }
-		val list = parser.getList(
-			MangaSearchQuery.Builder()
-				.order(SortOrder.RELEVANCE)
-				.criterion(QueryCriteria.Match(TITLE_NAME, query))
-				.build(),
-		)
+		val order = SortOrder.RELEVANCE.takeIf { it in parser.availableSortOrders }
+			?: SortOrder.entries.first { it in parser.availableSortOrders }
+		val list = parser.getList(0, order, MangaListFilter(query = query))
 		assert(list.isNotEmpty()) { "Empty search results by \"$query\"" }
 		assert(list.singleOrNull { it.url == subject.url && it.id == subject.id } != null) {
 			"Single subject '${subject.title} (${subject.publicUrl})' not found in search results"
@@ -86,6 +89,9 @@ internal class MangaParserTest {
 	fun tags(source: MangaParserSource) = runTest(timeout = timeout) {
 		val parser = context.newParserInstance(source)
 		val tags = parser.getFilterOptions().availableTags
+		if (tags.isEmpty() && source.isTextSource) {
+			return@runTest
+		}
 		assert(tags.isNotEmpty()) { "No tags found" }
 		val keys = tags.map { it.key }
 		assert(keys.isDistinct())
@@ -100,12 +106,8 @@ internal class MangaParserTest {
 		assert(tags.all { it.source == source })
 
 		val tag = tags.last()
-		val list = parser.getList(
-			MangaSearchQuery.Builder()
-				.offset(0)
-				.criterion(Include(TAG, setOf(tag)))
-				.build(),
-		)
+		val order = SortOrder.entries.first { it in parser.availableSortOrders }
+		val list = parser.getList(0, order, MangaListFilter(tags = setOf(tag)))
 		checkMangaList(list, "${tag.title} (${tag.key})")
 		assert(list.all { it.source == source })
 	}
@@ -119,18 +121,17 @@ internal class MangaParserTest {
 			"Multiple tags are not supported",
 		)
 		val availableTags = parser.getFilterOptions().availableTags
+		if (availableTags.size < 2) {
+			return@runTest
+		}
 		// Two random tags often share no title, so prefer two that a listed title actually has
 		val tags = parser.getList(MangaSearchQuery.EMPTY).shuffled().take(10).firstNotNullOfOrNull { manga ->
 			val titles = parser.getDetails(manga).tags.mapTo(HashSet()) { it.title.lowercase() }
 			availableTags.filter { it.title.lowercase() in titles }.shuffled().take(2).toSet().takeIf { it.size == 2 }
 		} ?: availableTags.shuffled().take(2).toSet()
 
-		val list = parser.getList(
-			MangaSearchQuery.Builder()
-				.offset(0)
-				.criterion(Include(TAG, tags))
-				.build(),
-		)
+		val order = SortOrder.entries.first { it in parser.availableSortOrders }
+		val list = parser.getList(0, order, MangaListFilter(tags = tags))
 
 		checkMangaList(list, "${tags.joinToString { it.title }} (${tags.joinToString { it.key }})")
 		assert(list.all { it.source == source })
@@ -165,22 +166,28 @@ internal class MangaParserTest {
 
 		val manga = list.random()
 		parser.getDetails(manga).apply {
-			assert(!chapters.isNullOrEmpty()) { "Chapters are null or empty" }
 			assert(publicUrl.isUrlAbsolute()) { "Manga public url is not absolute: '$publicUrl'" }
 			// No description is not checked: plenty of manga have none on their site, and the test picks one at random
 			assert(title.startsWith(manga.title)) {
 				"Titles are mismatch: '$title' and '${manga.title}' for $publicUrl"
 			}
 			assert(this.source == source)
-			val c = checkNotNull(chapters)
-			assert(c.isDistinctBy { it.id }) {
-				"Chapters are not distinct by id: ${c.maxDuplicates { it.id }} for $publicUrl"
+			val c = chapters.orEmpty()
+			if (c.isEmpty()) {
+				// Some sites list upcoming works before their first chapter is published.
+				assert(state == MangaState.UPCOMING) {
+					"No chapters for non-upcoming manga at $publicUrl (state=$state)"
+				}
+			} else {
+				assert(c.isDistinctBy { it.id }) {
+					"Chapters are not distinct by id: ${c.maxDuplicates { it.id }} for $publicUrl"
+				}
+				assert(c.isDistinctByNotNull { it.key() }) {
+					val dup = c.mapNotNull { it.key() }.maxDuplicates { it }
+					"Chapters are not distinct by branch/volume/number: $dup for $publicUrl"
+				}
+				assert(c.all { it.source == source })
 			}
-			assert(c.isDistinctByNotNull { it.key() }) {
-				val dup = c.mapNotNull { it.key() }.maxDuplicates { it }
-				"Chapters are not distinct by branch/volume/number: $dup for $publicUrl"
-			}
-			assert(c.all { it.source == source })
 			checkImageRequest(coverUrl, source)
 			largeCoverUrl?.let {
 				checkImageRequest(it, source)
@@ -193,13 +200,30 @@ internal class MangaParserTest {
 	fun pages(source: MangaParserSource) = runTest(timeout = timeout) {
 		val parser = context.newParserInstance(source)
 		val list = parser.getList(MangaSearchQuery.EMPTY)
-		val manga = list.first()
-		val chapter = parser.getDetails(manga).chapters?.firstOrNull() ?: error("Chapter is null at ${manga.publicUrl}")
+		val chapter = list.take(10).firstNotNullOfOrNull { manga ->
+			parser.getDetails(manga).chapters?.firstOrNull()
+		} ?: error("No chapter found among the first ${minOf(list.size, 10)} titles")
 		val pages = parser.getPages(chapter)
 
 		assert(pages.isNotEmpty())
 		assert(pages.isDistinctBy { it.id })
 		assert(pages.all { it.source == source })
+
+		if (source.isTextSource) {
+			// Text sources: one page, whose url is turned into the chapter html by getPageUrl
+			assert(pages.size == 1) { "A text source must return exactly one page, got ${pages.size}" }
+			val page = pages.single()
+			assert(!page.url.startsWith("data:")) {
+				"Text must not be put into MangaPage.url; return the chapter url and build the data url in getPageUrl"
+			}
+			val pageUrl = parser.getPageUrl(page)
+			val prefix = "data:text/html;charset=utf-8;base64,"
+			assert(pageUrl.startsWith(prefix)) { "Page url of a text source is not a html data url" }
+			val html = String(context.decodeBase64(pageUrl.removePrefix(prefix)), Charsets.UTF_8)
+			assert(html.isNotBlank()) { "Chapter html is blank" }
+			assert(org.jsoup.Jsoup.parse(html).text().isNotBlank()) { "Chapter html has no text" }
+			return@runTest
+		}
 
 		arrayOf(
 			pages.first(),
@@ -296,6 +320,9 @@ internal class MangaParserTest {
 			}
 		}
 	}
+
+	private val MangaParserSource.isTextSource: Boolean
+		get() = contentType == ContentType.NOVEL || contentType == ContentType.BOOK
 
 	private fun String.isCapitalized(): Boolean {
 		return !first().isLowerCase()

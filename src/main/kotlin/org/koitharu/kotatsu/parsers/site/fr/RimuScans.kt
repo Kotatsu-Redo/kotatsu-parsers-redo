@@ -39,7 +39,7 @@ import java.util.TimeZone
 internal class RimuScans(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.RIMUSCANS, pageSize = 24) {
 
-	override val configKeyDomain = ConfigKey.Domain("rimuscan.fr")
+	override val configKeyDomain = ConfigKey.Domain("rimucomics.com")
 
 	// The site's own default sort, "updated", is left out: it orders by a timestamp the site rewrites
 	// all the time (unrelated to chapter releases), so its pages overlap and skip titles.
@@ -231,7 +231,7 @@ internal class RimuScans(context: MangaLoaderContext) :
 		val locked = HashSet<String>()
 		val flight = FlightPayload(blob)
 
-		val array = flight.chapterArrays().maxByOrNull { it.length() }
+		val array = flight.arrays("chapters").maxByOrNull { it.length() }
 		for (i in 0 until (array?.length() ?: 0)) {
 			val json = when (val item = array?.opt(i)) {
 				is JSONObject -> item
@@ -312,12 +312,33 @@ internal class RimuScans(context: MangaLoaderContext) :
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
 
-		// The reader renders each page as <img src="/uploads/mangas/{slug}/chapters/{n}/NNN.webp?v=...">.
+		// Only the first page is server-rendered as an <img>; the complete list is the `images`
+		// array of the current chapter in the Next.js flight payload:
+		// [{"order":1,"url":"/uploads/mangas/{slug}/chapters/{n}/NNN.webp?v=..."}, ...].
+		// The other chapters of the payload carry an empty array, hence the largest one.
+		val flight = FlightPayload(decodePayload(doc))
+		val images = flight.arrays("images").maxByOrNull { it.length() }
+		val fromPayload = (0 until (images?.length() ?: 0))
+			.mapNotNull { i ->
+				when (val item = images?.opt(i)) {
+					is JSONObject -> item
+					is String -> flight.resolve(item) as? JSONObject
+					else -> null
+				}
+			}
+			.sortedBy { it.optInt("order", Int.MAX_VALUE) }
+			.mapNotNull { it.getStringOrNull("url")?.trim()?.nullIfEmpty() }
+
+		// Fallback: the <img src="/uploads/mangas/{slug}/chapters/{n}/NNN.webp?v=..."> tags.
 		// The credits page lives under /uploads/credits/ and is excluded by the selector.
+		val sources = fromPayload.ifEmpty {
+			doc.select("img[src*=/uploads/mangas/][src*=/chapters/]")
+				.mapNotNull { it.attr("src").trim().nullIfEmpty() }
+		}
+
 		// Pages are served through the Next.js image optimizer so they arrive as WebP: this
 		// dodges buggy hardware JPEG decoders (e.g. MediaTek libjpeg-alpha) and cuts bandwidth.
-		return doc.select("img[src*=/uploads/mangas/][src*=/chapters/]")
-			.mapNotNull { it.attr("src").trim().takeIf(String::isNotEmpty) }
+		return sources
 			.distinct()
 			.map { src ->
 				val optimized = optimizedImageUrl(src, PAGE_WIDTH)
@@ -433,10 +454,10 @@ internal class RimuScans(context: MangaLoaderContext) :
 
 		private val rows = HashMap<String, Any?>()
 
-		/** Every `"chapters":[...]` array in the payload. */
-		fun chapterArrays(): List<JSONArray> {
+		/** Every `"<key>":[...]` array in the payload. */
+		fun arrays(key: String): List<JSONArray> {
 			val result = ArrayList<JSONArray>()
-			val marker = "\"chapters\":["
+			val marker = "\"$key\":["
 			var idx = 0
 			while (true) {
 				val at = blob.indexOf(marker, idx)

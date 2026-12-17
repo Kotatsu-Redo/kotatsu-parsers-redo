@@ -7,6 +7,7 @@ import tasks.bundle.ParsersApiTask
 import tasks.bundle.SignBundleTask
 import tasks.tests.CheckNewerThanPublishedTask
 import tasks.tests.CheckSourcesChangedTask
+import tasks.tests.SelectBaselineTestsTask
 import tasks.tests.SelectParserTestsTask
 import tasks.tests.SummarizeParserTestsTask
 import java.util.Properties
@@ -360,6 +361,17 @@ tasks.register<SelectParserTestsTask>("selectParserTests") {
     outputDir.set(parsersTestsDir)
 }
 
+tasks.register<SelectBaselineTestsTask>("selectBaselineTests") {
+    group = "verification"
+    description = "Finds sampled sources that failed in the pull request's test run so they can be re-tested against master."
+    testsDir.set(parsersTestsDir)
+    resultsDir.set(
+        layout.projectDirectory.dir(providers.gradleProperty("testResultsDir"))
+            .orElse(layout.buildDirectory.dir("test-results/test")),
+    )
+    outputDir.set(parsersTestsDir)
+}
+
 tasks.register<SummarizeParserTestsTask>("summarizeParserTests") {
     group = "verification"
     description = "Says how the live tests of the selected sources went, and whether a person has to look."
@@ -368,6 +380,7 @@ tasks.register<SummarizeParserTestsTask>("summarizeParserTests") {
         layout.projectDirectory.dir(providers.gradleProperty("testResultsDir"))
             .orElse(layout.buildDirectory.dir("test-results/test")),
     )
+    baselineResultsDir.set(parsersTestsDir.map { it.dir("baseline") })
     removedResultsDir.set(parsersTestsDir.map { it.dir("removed") })
     outputDir.set(parsersTestsDir)
 }
