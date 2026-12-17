@@ -56,6 +56,7 @@ jobs:
         run: |
           ./gradlew selectParserTests "-PcomparedWith=HEAD~1"
           echo "sources=$(cat build/parsersTests/sources.txt)" >> "$GITHUB_OUTPUT"
+          echo "sampled=$(cat build/parsersTests/sampled.txt)" >> "$GITHUB_OUTPUT"
           echo "removed=$(cat build/parsersTests/removed.txt)" >> "$GITHUB_OUTPUT"
           echo "chosen=true" >> "$GITHUB_OUTPUT"
           if [ -s build/parsersTests/protected.txt ]; then
@@ -70,6 +71,31 @@ jobs:
           SOURCES: ${{ steps.select.outputs.sources }}
         run: ./gradlew test --tests 'org.koitharu.kotatsu.parsers.MangaParserTest' "-PtestSources=$SOURCES"
 
+      # When a shared base class, helper, or core file changed, sampled sources that failed may already be broken or
+      # behind Cloudflare on master. Re-test only those failed sampled sources on HEAD~1 so pre-existing site breakage
+      # is told apart from regressions introduced by the pull request.
+      - name: Test failed sampled sources as master has them
+        if: ${{ !cancelled() && steps.select.outputs.sampled != '' }}
+        run: |
+          ./gradlew selectBaselineTests
+          BASELINE="$(cat build/parsersTests/baseline.txt)"
+          if [ -z "$BASELINE" ]; then
+            exit 0
+          fi
+          if [ ! -d "$RUNNER_TEMP/master" ]; then
+            git worktree add --detach "$RUNNER_TEMP/master" HEAD~1
+          fi
+          rm -rf "$RUNNER_TEMP/master/build/test-results/test"
+          (
+            cd "$RUNNER_TEMP/master"
+            ./gradlew test --tests 'org.koitharu.kotatsu.parsers.MangaParserTest' "-PtestSources=$BASELINE" \
+              || echo "::warning::The failed sampled sources could not be tested as master has them"
+          )
+          mkdir -p "$GITHUB_WORKSPACE/build/parsersTests/baseline"
+          if [ -d "$RUNNER_TEMP/master/build/test-results/test" ]; then
+            find "$RUNNER_TEMP/master/build/test-results/test" -name '*.xml' -exec cp {} "$GITHUB_WORKSPACE/build/parsersTests/baseline/" \;
+          fi
+
       # What a pull request removes is gone from it and cannot be tested in it, so it is tested as master has it: that
       # tells a source whose site is gone from one that works. Three of the tests are enough to tell, and dozens of
       # sites that no longer answer would take hours with all of them. A run that could not be made does not stop
@@ -79,16 +105,21 @@ jobs:
         env:
           REMOVED: ${{ steps.select.outputs.removed }}
         run: |
-          git worktree add --detach "$RUNNER_TEMP/master" HEAD~1
-          cd "$RUNNER_TEMP/master"
-          ./gradlew test "-PtestSources=$REMOVED" \
-            --tests 'org.koitharu.kotatsu.parsers.MangaParserTest.list' \
-            --tests 'org.koitharu.kotatsu.parsers.MangaParserTest.details' \
-            --tests 'org.koitharu.kotatsu.parsers.MangaParserTest.link' \
-            || echo "::warning::The removed sources could not be tested as master has them"
+          if [ ! -d "$RUNNER_TEMP/master" ]; then
+            git worktree add --detach "$RUNNER_TEMP/master" HEAD~1
+          fi
+          rm -rf "$RUNNER_TEMP/master/build/test-results/test"
+          (
+            cd "$RUNNER_TEMP/master"
+            ./gradlew test "-PtestSources=$REMOVED" \
+              --tests 'org.koitharu.kotatsu.parsers.MangaParserTest.list' \
+              --tests 'org.koitharu.kotatsu.parsers.MangaParserTest.details' \
+              --tests 'org.koitharu.kotatsu.parsers.MangaParserTest.link' \
+              || echo "::warning::The removed sources could not be tested as master has them"
+          )
           mkdir -p "$GITHUB_WORKSPACE/build/parsersTests/removed"
-          if [ -d build/test-results/test ]; then
-            find build/test-results/test -name '*.xml' -exec cp {} "$GITHUB_WORKSPACE/build/parsersTests/removed/" \;
+          if [ -d "$RUNNER_TEMP/master/build/test-results/test" ]; then
+            find "$RUNNER_TEMP/master/build/test-results/test" -name '*.xml' -exec cp {} "$GITHUB_WORKSPACE/build/parsersTests/removed/" \;
           fi
 
       - name: Sum up

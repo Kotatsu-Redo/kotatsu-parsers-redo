@@ -28,9 +28,11 @@ import org.koitharu.kotatsu.parsers.util.generateUid
 import org.koitharu.kotatsu.parsers.util.htmlPageUrl
 import org.koitharu.kotatsu.parsers.util.nullIfEmpty
 import org.koitharu.kotatsu.parsers.util.parseHtml
+import org.koitharu.kotatsu.parsers.util.runCatchingCancellable
 import org.koitharu.kotatsu.parsers.util.textPages
 import org.koitharu.kotatsu.parsers.util.toAbsoluteUrl
 import org.koitharu.kotatsu.parsers.util.urlDecode
+import java.io.IOException
 import java.util.EnumSet
 import java.util.Locale
 
@@ -38,7 +40,10 @@ import java.util.Locale
 internal class LibraryGenesisParser(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.LIBGEN, pageSize = 25) {
 
-	override val configKeyDomain = ConfigKey.Domain("libgen.li", "libgen.bz", "libgen.gl", "libgen.vg", "libgen.la")
+	override val configKeyDomain = ConfigKey.Domain("libgen.bz", "libgen.la", "libgen.li", "libgen.gl")
+
+	@Volatile
+	private var preferredMirror: String? = null
 
 	override val availableSortOrders: Set<SortOrder> = EnumSet.of(
 		SortOrder.UPDATED,
@@ -70,11 +75,6 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 			?.replace(MULTI_SPACE, " ")
 			?.trim()
 			?.nullIfEmpty()
-		val req = if (sanitizedQuery != null) {
-			"$sanitizedQuery ext:epub"
-		} else {
-			"ext:epub"
-		}
 
 		val topics = if (filter.tags.isNotEmpty()) {
 			filter.tags.map { it.key }
@@ -82,39 +82,79 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 			listOf("f", "l")
 		}
 
-		val url = "https://$domain/index.php".toHttpUrl().newBuilder().apply {
-			addQueryParameter("req", req)
+		var lastError: Exception? = null
+		val mirrors = candidateDomains()
+		for ((index, mirror) in mirrors.withIndex()) {
+			if (index > 0) {
+				delay(500L * index)
+			}
+			val url = buildListUrl(mirror, page, order, sanitizedQuery, topics)
+			try {
+				val doc = webClient.httpGet(url).parseHtml()
+				val items = parseBookList(doc, mirror)
+				if (items.isNotEmpty()) {
+					preferredMirror = mirror
+					return items
+				}
+				// Browsing EPUBs should always return results; an empty response indicates a transient Sphinx/mirror error.
+				if (sanitizedQuery == null || isMirrorErrorPage(doc)) {
+					continue
+				}
+				return emptyList()
+			} catch (e: IOException) {
+				if (e is HttpStatusException && e.statusCode in 400..499 && e.statusCode != 403 && e.statusCode != 429) {
+					throw e
+				}
+				lastError = e
+			}
+		}
+		if (lastError != null) {
+			throw lastError
+		}
+		return emptyList()
+	}
+
+	private fun buildListUrl(
+		mirror: String,
+		page: Int,
+		order: SortOrder,
+		sanitizedQuery: String?,
+		topics: List<String>,
+	): HttpUrl = "https://$mirror/index.php".toHttpUrl().newBuilder().apply {
+		if (sanitizedQuery != null) {
+			addQueryParameter("req", "$sanitizedQuery ext:epub")
 			addQueryParameter("gmode", "on")
 			addQueryParameter("columns[]", "t")
 			addQueryParameter("columns[]", "a")
-			addQueryParameter("objects[]", "f")
-			for (topic in topics) {
-				addQueryParameter("topics[]", topic)
+		} else {
+			// Querying the indexed extension column directly avoids slow Sphinx full-text scans
+			addQueryParameter("req", "epub")
+			addQueryParameter("columns[]", "e")
+		}
+		addQueryParameter("objects[]", "f")
+		for (topic in topics) {
+			addQueryParameter("topics[]", topic)
+		}
+		addQueryParameter("res", pageSize.toString())
+		addQueryParameter("covers", "on")
+		addQueryParameter("filesuns", "all")
+		addQueryParameter("curtab", "f")
+		when (order) {
+			SortOrder.NEWEST -> {
+				addQueryParameter("order", "year")
+				addQueryParameter("ordermode", "desc")
 			}
-			addQueryParameter("res", pageSize.toString())
-			addQueryParameter("covers", "on")
-			addQueryParameter("filesuns", "all")
-			addQueryParameter("curtab", "f")
-			when (order) {
-				SortOrder.NEWEST -> {
-					addQueryParameter("order", "year")
-					addQueryParameter("ordermode", "desc")
-				}
-				else -> {
-					addQueryParameter("order", "f_id")
-					addQueryParameter("ordermode", "desc")
-				}
+			else -> {
+				addQueryParameter("order", "f_id")
+				addQueryParameter("ordermode", "desc")
 			}
-			if (page > 1) {
-				addQueryParameter("page", page.toString())
-			}
-		}.build()
+		}
+		if (page > 1) {
+			addQueryParameter("page", page.toString())
+		}
+	}.build()
 
-		val doc = webClient.httpGet(url).parseHtml()
-		return parseBookList(doc)
-	}
-
-	private fun parseBookList(doc: Document): List<Manga> {
+	private fun parseBookList(doc: Document, activeDomain: String): List<Manga> {
 		val rows = doc.select("table#tablelibgen tbody tr, table.table tbody tr")
 			.ifEmpty { doc.select("tr:has(a[href*=ads.php?md5=])") }
 		val seen = HashSet<String>(rows.size)
@@ -138,10 +178,12 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 			val titleLink = titleCell.select("a[href*=edition.php]")
 				.firstOrNull { it.text().isNotBlank() }
 				?: return@mapNotNull null
-			val title = titleLink.text().trim().nullIfEmpty() ?: return@mapNotNull null
+			val title = titleLink.ownText().trim().nullIfEmpty()
+				?: titleLink.text().trim().nullIfEmpty()
+				?: return@mapNotNull null
 
 			val author = tds.getOrNull(titleCellIndex + 1)?.text()?.trim()?.nullIfEmpty()
-			val cover = row.selectFirst("img[src]")?.attr("src")?.trim()?.nullIfEmpty()?.toAbsoluteUrl(domain)
+			val cover = row.selectFirst("img[src]")?.attr("src")?.trim()?.nullIfEmpty()?.toAbsoluteUrl(activeDomain)
 			val relUrl = "/ads.php?md5=$md5"
 
 			Manga(
@@ -165,8 +207,8 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 	override suspend fun getDetails(manga: Manga): Manga {
 		val md5 = extractMd5(manga.url)
 			?: throw ParseException("Missing MD5 hash in URL", manga.publicUrl)
-		val adsUrl = "https://$domain/ads.php?md5=$md5"
-		val adsDoc = webClient.httpGet(adsUrl).parseHtml()
+		val (activeDomain, adsDoc) = fetchAdsDocument(md5)
+		val adsUrl = "https://$activeDomain/ads.php?md5=$md5"
 
 		val bibtex = adsDoc.selectFirst("textarea#bibtext")?.text().orEmpty()
 		val adsTitle = extractBibtexField(bibtex, "title")
@@ -176,11 +218,11 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 		val adsIsbn = extractBibtexField(bibtex, "isbn")
 
 		val cover = adsDoc.selectFirst("a[href*=/covers/] img, a[href*=/fictioncovers/] img")
-			?.attr("src")?.trim()?.nullIfEmpty()?.toAbsoluteUrl(domain)
+			?.attr("src")?.trim()?.nullIfEmpty()?.toAbsoluteUrl(activeDomain)
 			?: manga.largeCoverUrl
 			?: manga.coverUrl
 
-		val dlHref = adsDoc.selectFirst("a[href^=get.php], a[href*=/get.php?]")?.attr("href")?.trim()?.nullIfEmpty()
+		adsDoc.selectFirst("a[href^=get.php], a[href*=/get.php?]")?.attr("href")?.trim()?.nullIfEmpty()
 			?: throw ParseException("Download link not found on Library Genesis page", adsUrl)
 
 		val description = buildList {
@@ -234,7 +276,7 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 			?: throw ParseException("Missing MD5 hash in chapter URL", page.url)
 		val entryPath = EpubReader.extractQueryParam(page.url, "entry")?.urlDecode() ?: "*"
 
-		val epub = fetchEpub("https://$domain/ads.php?md5=$md5")
+		val epub = fetchEpub(md5)
 
 		val html = if (entryPath == "*") {
 			epub.renderFullBookHtml(context)
@@ -246,15 +288,15 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 	}
 
 	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
-		if (link.host != domain) return null
+		if (candidateDomains().none { it.equals(link.host, ignoreCase = true) }) return null
 		val md5 = link.queryParameter("md5")?.lowercase(Locale.ROOT)?.takeIf { it.length == 32 } ?: return null
 		val relUrl = "/ads.php?md5=$md5"
-		val adsDoc = webClient.httpGet(relUrl.toAbsoluteUrl(domain)).parseHtml()
+		val (activeDomain, adsDoc) = fetchAdsDocument(md5)
 		val bibtex = adsDoc.selectFirst("textarea#bibtext")?.text().orEmpty()
 		val title = extractBibtexField(bibtex, "title") ?: return null
 		val author = extractBibtexField(bibtex, "author")
 		val cover = adsDoc.selectFirst("a[href*=/covers/] img, a[href*=/fictioncovers/] img")
-			?.attr("src")?.trim()?.nullIfEmpty()?.toAbsoluteUrl(domain)
+			?.attr("src")?.trim()?.nullIfEmpty()?.toAbsoluteUrl(activeDomain)
 		return Manga(
 			id = generateUid(relUrl),
 			title = title,
@@ -272,35 +314,92 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 		)
 	}
 
-	private suspend fun fetchEpub(adsUrl: String): ParsedEpub {
+	private suspend fun fetchAdsDocument(md5: String): Pair<String, Document> {
 		var lastError: Exception? = null
-		repeat(3) { attempt ->
-			if (attempt > 0) {
-				delay(600L * attempt)
+		val mirrors = candidateDomains()
+		for ((index, mirror) in mirrors.withIndex()) {
+			if (index > 0) {
+				delay(500L * index)
 			}
-			val currentDoc = webClient.httpGet(adsUrl).parseHtml()
-			val dlHref = currentDoc.selectFirst("a[href^=get.php], a[href*=/get.php?]")
-				?.attr("href")?.trim()?.nullIfEmpty()
-				?: throw ParseException("Download link not found on Library Genesis page", adsUrl)
-			val dlUrl = if (dlHref.startsWith("http")) {
-				dlHref
-			} else {
-				"https://$domain/${dlHref.trimStart('/')}"
-			}
-			val headers = Headers.headersOf("Referer", adsUrl)
+			val adsUrl = "https://$mirror/ads.php?md5=$md5"
 			try {
-				return webClient.httpGet(dlUrl, headers).use { response ->
+				val doc = webClient.httpGet(adsUrl).parseHtml()
+				if (doc.selectFirst("a[href^=get.php], a[href*=/get.php?]") != null) {
+					preferredMirror = mirror
+					return mirror to doc
+				}
+			} catch (e: IOException) {
+				if (e is HttpStatusException && e.statusCode in 400..499 && e.statusCode != 403 && e.statusCode != 429) {
+					throw e
+				}
+				lastError = e
+			}
+		}
+		throw lastError ?: ParseException("Download link not found on Library Genesis page", "https://$domain/ads.php?md5=$md5")
+	}
+
+	private suspend fun fetchEpub(md5: String): ParsedEpub {
+		var lastError: Exception? = null
+		val mirrors = candidateDomains()
+		for ((index, mirror) in mirrors.withIndex()) {
+			if (index > 0) {
+				delay(400L * index)
+			}
+			val adsUrl = "https://$mirror/ads.php?md5=$md5"
+			val result = runCatchingCancellable {
+				val currentDoc = webClient.httpGet(adsUrl).parseHtml()
+				val dlHref = currentDoc.selectFirst("a[href^=get.php], a[href*=/get.php?]")
+					?.attr("href")?.trim()?.nullIfEmpty()
+					?: return@runCatchingCancellable null
+				val dlUrl = if (dlHref.startsWith("http")) {
+					dlHref
+				} else {
+					"https://$mirror/${dlHref.trimStart('/')}"
+				}
+				val headers = Headers.headersOf("Referer", adsUrl)
+				webClient.httpGet(dlUrl, headers).use { response ->
 					EpubReader.parseStream(response.body.byteStream(), adsUrl)
 				}
-			} catch (e: HttpStatusException) {
-				if (e.statusCode == 503 || e.statusCode == 502 || e.statusCode == 429) {
-					lastError = e
-				} else {
-					throw e
+			}
+			result.getOrNull()?.let {
+				preferredMirror = mirror
+				return it
+			}
+			result.exceptionOrNull()?.let { err ->
+				if (err is HttpStatusException && err.statusCode in 400..499 && err.statusCode != 403 && err.statusCode != 429) {
+					throw err
+				}
+				if (err is Exception) {
+					lastError = err
 				}
 			}
 		}
-		throw lastError ?: ParseException("Failed to download EPUB from Library Genesis", adsUrl)
+		throw lastError ?: ParseException("Failed to download EPUB from Library Genesis", "https://$domain/ads.php?md5=$md5")
+	}
+
+	private fun candidateDomains(): List<String> = buildList {
+		preferredMirror?.let(::add)
+		val configured = domain
+		if (none { it.equals(configured, ignoreCase = true) }) {
+			add(configured)
+		}
+		for (preset in configKeyDomain.presetValues) {
+			if (none { it.equals(preset, ignoreCase = true) }) {
+				add(preset)
+			}
+		}
+	}
+
+	private fun isMirrorErrorPage(doc: Document): Boolean {
+		if (doc.selectFirst("table#tablelibgen") != null) return false
+		val text = doc.text()
+		return text.contains("connection to", ignoreCase = true) ||
+			text.contains("sphinx", ignoreCase = true) ||
+			text.contains("too many connections", ignoreCase = true) ||
+			text.contains("sql", ignoreCase = true) ||
+			text.contains("service unavailable", ignoreCase = true) ||
+			text.contains("bad gateway", ignoreCase = true) ||
+			text.length < 200
 	}
 
 	private fun extractMd5(url: String): String? =

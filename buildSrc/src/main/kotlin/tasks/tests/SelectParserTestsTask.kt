@@ -128,7 +128,11 @@ abstract class SelectParserTestsTask : DefaultTask() {
 		val removedBroken: List<String>,
 		val removedLive: List<String>,
 	) {
-		val tested: List<String> = (own + groups.flatMap { it.sampled } + everythingSampled).distinct().sorted()
+		val sampled: List<String> = (groups.flatMap { it.sampled } + everythingSampled)
+			.filter { it !in own.toSet() }
+			.distinct()
+			.sorted()
+		val tested: List<String> = (own + sampled).distinct().sorted()
 		val untested: Int = untestedChanged.size + untestedDeleted.size
 	}
 
@@ -164,7 +168,9 @@ abstract class SelectParserTestsTask : DefaultTask() {
 		val out = outputDir.get().asFile
 		out.mkdirs()
 		val tested = selection?.tested.orEmpty()
+		val sampled = selection?.sampled.orEmpty()
 		File(out, "sources.txt").writeText(tested.joinToString(","))
+		File(out, "sampled.txt").writeText(sampled.joinToString(","))
 		File(out, "plan.md").writeText(plan)
 		File(out, "removed.txt").writeText(selection?.removedLive.orEmpty().joinToString(","))
 		File(out, "protected.txt").writeText(protectedFiles.joinToString("\n"))

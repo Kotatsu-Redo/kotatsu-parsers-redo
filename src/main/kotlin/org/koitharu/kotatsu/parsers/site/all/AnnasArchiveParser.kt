@@ -10,6 +10,7 @@ import org.jsoup.HttpStatusException
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import org.koitharu.kotatsu.parsers.Broken
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
@@ -42,6 +43,7 @@ import org.koitharu.kotatsu.parsers.util.urlDecode
 import java.util.EnumSet
 import java.util.Locale
 
+@Broken("Anna's Archive shut down on 2026-12-16")
 @MangaSourceParser("ANNAS_ARCHIVE", "Anna's Archive", "", ContentType.BOOK)
 internal class AnnasArchiveParser(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.ANNAS_ARCHIVE, pageSize = 25) {

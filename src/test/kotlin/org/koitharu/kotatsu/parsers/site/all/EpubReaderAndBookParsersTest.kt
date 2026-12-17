@@ -112,6 +112,51 @@ internal class EpubReaderAndBookParsersTest {
 	}
 
 	@Test
+	fun weLibParsesPopularAndSearchBookCardsAndFiltersEpub() {
+		val parser = WeLibParser(MangaLoaderContextMock)
+		val html = """
+			<div class="book-list">
+				<div class="book-card border-b">
+					<a href="/md5/7cdffc57a98d34c7f0b96af8ece5592a">
+						<img src="https://img.y-cdn-y.com/covers/proxy?url=abc&amp;md5=7cdffc57a98d34c7f0b96af8ece5592a"
+							data-title="Children of Dune" data-author="Frank Herbert" />
+					</a>
+					<div>
+						<a href="/md5/7cdffc57a98d34c7f0b96af8ece5592a"><h2>Children of Dune</h2></a>
+						<p><a href="/search?q=Frank%20Herbert">Frank Herbert</a></p>
+						<span title="4.0 / 5">4.0</span>
+						<p class="line-clamp-2">The desert planet of Arrakis.<button class="read-more-btn">Read more…</button></p>
+						<div class="overflow-x-auto"><span class="font-semibold text-sm uppercase">epub · PDF</span></div>
+					</div>
+				</div>
+				<div class="book-card border-b">
+					<a href="/md5/b915e7c337fe32e5ea2cfdbf8bfb27b0">
+						<img src="https://img.y-cdn-y.com/covers/proxy?url=def" data-title="PDF Only Book" data-author="Some Author" />
+					</a>
+					<div>
+						<a href="/md5/b915e7c337fe32e5ea2cfdbf8bfb27b0"><h2>PDF Only Book</h2></a>
+						<div class="overflow-x-auto"><span class="font-semibold text-sm uppercase">pdf</span></div>
+					</div>
+				</div>
+			</div>
+		""".trimIndent()
+
+		val epubOnly = parser.parseBookCards(html, "https://welib.gl/popular?interval=24h&offset=0&limit=25", requireEpub = true)
+		assertEquals(1, epubOnly.size)
+		assertEquals("Children of Dune", epubOnly[0].title)
+		assertEquals("/md5/7cdffc57a98d34c7f0b96af8ece5592a", epubOnly[0].url)
+		assertEquals(setOf("Frank Herbert"), epubOnly[0].authors)
+		assertEquals(0.8f, epubOnly[0].rating)
+		assertEquals("The desert planet of Arrakis.", epubOnly[0].description)
+		assertEquals(ContentType.BOOK, MangaParserSource.WELIB.contentType)
+
+		val allCards = parser.parseBookCards(html, "https://welib.gl/search?q=dune&ext=epub", requireEpub = false)
+		assertEquals(2, allCards.size)
+		assertEquals("PDF Only Book", allCards[1].title)
+		assertEquals(setOf("Some Author"), allCards[1].authors)
+	}
+
+	@Test
 	fun libraryGenesisStreamsLargeEpubFastWithEarlyStop() = runTest {
 		val parser = LibraryGenesisParser(MangaLoaderContextMock)
 		val stub = Manga(

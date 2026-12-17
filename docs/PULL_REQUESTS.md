@@ -48,6 +48,11 @@ is red and waits for a code owner, and nobody can approve their own pull request
 - When anything that every source goes through changed, `core`, `util`, the contract, the build itself, 30
   sources taken from all of them are tested as well. That shows what such a change breaks, and the check is red
   anyway: see above.
+- Sampled sources are listed in their own **Sampled sources** table apart from **Changed sources**. When a sampled
+  source fails or hits Cloudflare or sign-in on the pull request, it is re-tested against `master` (`HEAD~1`):
+  failures that already happen on `master` are marked as pre-existing and do not block the check, while new
+  failures that did not happen on `master` are flagged as regressions. If only a shared file changed and no sampled
+  source passed, the check still asks for review.
 - The samples are picked by the commit, so running again tests the same ones.
 - Sources marked `@Broken` are left out.
 - A change that leaves nothing to test, one that is only in broken sources for instance, is listed as untested and
@@ -80,6 +85,11 @@ picked by the commit, so the pull request's own may be other sources.
 The removed sources to test are in `build/parsersTests/removed.txt`. The pull request's check runs the `list`,
 `details` and `link` tests for them in a checkout of `master`, and `summarizeParserTests` expects the results as
 JUnit XML in `build/parsersTests/removed/`.
+
+Likewise, sampled sources are written to `build/parsersTests/sampled.txt`. After the pull request's tests finish,
+`selectBaselineTests` writes the failed sampled sources to `build/parsersTests/baseline.txt`, the workflow re-tests
+them in the `master` checkout, and `summarizeParserTests` reads those JUnit XML results from
+`build/parsersTests/baseline/`.
 
 ## Why somebody has to read it
 
