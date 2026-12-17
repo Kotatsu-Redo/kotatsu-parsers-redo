@@ -354,8 +354,8 @@ internal class ZLibraryParser(context: MangaLoaderContext) :
 		}
 
 		fun addBook(href: String, rawTitle: String?, rawAuthor: String?, rawCover: String?, rawRating: String?) {
-			val (id, hash) = parseBookIdHash(href) ?: return
-			val relUrl = "/book/$id/$hash"
+			val ref = parseBookRef(href) ?: return
+			val relUrl = ref.relUrl
 			if (!seen.add(relUrl)) return
 			val title = rawTitle?.trim()?.nullIfEmpty() ?: return
 			val authors = rawAuthor?.split(',', ';')
@@ -366,12 +366,17 @@ internal class ZLibraryParser(context: MangaLoaderContext) :
 			val cover = resolveCover(rawCover)
 			val rating = rawRating?.toFloatOrNull()?.takeIf { it > 0f }?.let { (it / 5f).coerceIn(0f, 1f) }
 				?: RATING_UNKNOWN
+			val publicUrl = when {
+				href.startsWith("http://") || href.startsWith("https://") -> href
+				href.startsWith("/") -> href.toAbsoluteUrl(domain)
+				else -> relUrl.toAbsoluteUrl(domain)
+			}
 			results += Manga(
 				id = generateUid(relUrl),
 				title = title,
 				altTitles = emptySet(),
 				url = relUrl,
-				publicUrl = relUrl.toAbsoluteUrl(domain),
+				publicUrl = publicUrl,
 				rating = rating,
 				contentRating = null,
 				coverUrl = cover,
@@ -423,20 +428,24 @@ internal class ZLibraryParser(context: MangaLoaderContext) :
 	}
 
 	override suspend fun getDetails(manga: Manga): Manga {
-		val (bookId, bookHash) = parseBookIdHash(manga.url)
+		val ref = parseBookRef(manga.url)
 			?: throw ParseException("Invalid Z-Library book URL", manga.publicUrl)
 
-		val detailJson = eapiGet("/eapi/book/$bookId/$bookHash")
+		val detailJson = eapiGet(ref.eapiPath)
 		var bookObj = detailJson.optJSONObject("book") ?: detailJson
 		val parsedMeta = bookObj.toManga() ?: manga
 
-		// Only query /formats when the primary edition lacks a Litera readOnlineUrl
-		var targetId = bookId
-		var targetHash = bookHash
+		// Resolve numeric id + hash from the EAPI payload (needed when manga.url uses the new /book/<slug> format)
+		var targetId = bookObj.opt("id")?.toString()?.trim()?.nullIfEmpty()
+			?: (ref as? BookRef.IdHash)?.id
+			?: throw ParseException("Missing book ID in Z-Library details", manga.publicUrl)
+		var targetHash = bookObj.getStringOrNull("hash")
+			?: (ref as? BookRef.IdHash)?.hash
+			?: throw ParseException("Missing book hash in Z-Library details", manga.publicUrl)
 		var targetMd5 = bookObj.getStringOrNull("md5")?.lowercase(Locale.ROOT)
 		var readOnlineUrl = bookObj.getStringOrNull("readOnlineUrl")
 		if (readOnlineUrl.isNullOrBlank()) {
-			val formatsJson = runCatchingCancellable { eapiGet("/eapi/book/$bookId/$bookHash/formats") }.getOrNull()
+			val formatsJson = runCatchingCancellable { eapiGet("/eapi/book/$targetId/$targetHash/formats") }.getOrNull()
 			val formats = formatsJson?.optJSONArray("books")
 			if (formats != null) {
 				for (i in 0 until formats.length()) {
@@ -526,8 +535,8 @@ internal class ZLibraryParser(context: MangaLoaderContext) :
 
 	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
 		if (link.host != domain) return null
-		val (bookId, bookHash) = parseBookIdHash(link.encodedPath) ?: return null
-		val detailJson = eapiGet("/eapi/book/$bookId/$bookHash")
+		val ref = parseBookRef(link.encodedPath) ?: return null
+		val detailJson = eapiGet(ref.eapiPath)
 		return (detailJson.optJSONObject("book") ?: detailJson).toManga()
 	}
 
@@ -1071,14 +1080,39 @@ internal class ZLibraryParser(context: MangaLoaderContext) :
 		)
 	}
 
+	private sealed interface BookRef {
+		val relUrl: String
+		val eapiPath: String
+
+		data class IdHash(val id: String, val hash: String) : BookRef {
+			override val relUrl: String get() = "/book/$id/$hash"
+			override val eapiPath: String get() = "/eapi/book/$id/$hash"
+		}
+
+		data class Slug(val code: String) : BookRef {
+			override val relUrl: String get() = "/book/$code"
+			override val eapiPath: String get() = "/eapi/book/$code"
+		}
+	}
+
 	private fun parseBookIdHash(url: String): Pair<String, String>? {
 		val match = BOOK_PATH_REGEX.find(url) ?: return null
 		return match.groupValues[1] to match.groupValues[2]
 	}
 
+	private fun parseBookRef(url: String): BookRef? {
+		val legacy = BOOK_PATH_REGEX.find(url)
+		if (legacy != null) {
+			return BookRef.IdHash(legacy.groupValues[1], legacy.groupValues[2])
+		}
+		val slug = BOOK_SLUG_PATH_REGEX.find(url) ?: return null
+		return BookRef.Slug(slug.groupValues[1])
+	}
+
 	private companion object {
 		const val COOKIE_USER_ID = "remix_userid"
 		const val COOKIE_USER_KEY = "remix_userkey"
-		val BOOK_PATH_REGEX = Regex("""/book/(\d+)/([a-zA-Z0-9]+)""")
+		val BOOK_PATH_REGEX = Regex("""/book/(\d+)/([a-zA-Z0-9]+)(?:/|\?|#|$)""")
+		val BOOK_SLUG_PATH_REGEX = Regex("""/book/([a-zA-Z0-9_-]{4,})(?:/|\?|#|$)""")
 	}
 }

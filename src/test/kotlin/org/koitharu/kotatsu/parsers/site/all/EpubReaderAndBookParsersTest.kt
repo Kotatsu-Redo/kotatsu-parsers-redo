@@ -220,6 +220,25 @@ internal class EpubReaderAndBookParsersTest {
 		assertEquals("/book/999/cafebabe", classic[0].url)
 		assertEquals(setOf("Isaac Asimov"), classic[0].authors)
 		assertEquals("https://s3proxy-alp2-covers.cdn-zlib.sk/covers400/books/999.jpg", classic[0].coverUrl)
+
+		val slugHtml = """
+			<div id="searchResultBox">
+				<z-bookcard
+					id="129491147"
+					href="/book/YA90bNgxXE/le-quartette-dalexandrie.html"
+					rating="0.0">
+					<img data-src="https://s3proxy-alp2-covers.cdn-zlib.sk/covers100/collections/userbooks/88b7.jpg" />
+					<div slot="title">Le quartette d'Alexandrie</div>
+					<div slot="author">Hérodote &amp; Diodore</div>
+				</z-bookcard>
+			</div>
+		""".trimIndent()
+		val slugResults = parser.parseWebSearchResults(slugHtml, "https://z-lib.gd/s/alexandry?extensions%5B%5D=epub")
+		assertEquals(1, slugResults.size)
+		assertEquals("Le quartette d'Alexandrie", slugResults[0].title)
+		assertEquals("/book/YA90bNgxXE", slugResults[0].url)
+		assertEquals("https://z-lib.gd/book/YA90bNgxXE/le-quartette-dalexandrie.html", slugResults[0].publicUrl)
+		assertEquals(setOf("Hérodote & Diodore"), slugResults[0].authors)
 	}
 
 	@Test
