@@ -17,6 +17,7 @@ import org.koitharu.kotatsu.parsers.util.json.mapJSONToSet
 import java.text.SimpleDateFormat
 import java.util.EnumSet
 import java.util.Locale
+import java.util.TimeZone
 
 internal abstract class MangaKParser(
 	context: MangaLoaderContext,
@@ -27,8 +28,6 @@ internal abstract class MangaKParser(
 	override val configKeyDomain = ConfigKey.Domain(domain)
 
 	private val apiUrl: String get() = "https://api.$domain"
-
-	private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
 
 	/** Demographics the site's titles are tagged with; empty when its API has no such data. */
 	protected open val supportedDemographics: Set<Demographic> = EnumSet.of(
@@ -119,7 +118,7 @@ internal abstract class MangaKParser(
 				append(query.urlEncoded())
 			}
 
-			filter.author?.trim()?.takeIf { it.isNotEmpty() }?.let { author ->
+			filter.author?.toSlug()?.takeIf { it.isNotEmpty() }?.let { author ->
 				append("&author=")
 				append(author.urlEncoded())
 			}
@@ -238,18 +237,25 @@ internal abstract class MangaKParser(
 			MangaTag(genre.getString("name").toTitleCase(sourceLocale), slug, source)
 		}.orEmpty()
 
-	// Links carry the slug (https://<domain>/<slug>[/<chapter>]), while Manga.url is the API id.
+	// Links are either https://<domain>/titles/<id>-<slug>[/<chapter>] or https://<domain>/<slug>[/<chapter>],
+	// while Manga.url is the API id.
 	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
 		if (link.host.removePrefix("www.") != domain) return null
-		val slug = link.pathSegments.firstOrNull()?.nullIfEmpty() ?: return null
-		val id = runCatchingCancellable {
-			webClient.httpGet("$apiUrl/titles/by-slug/${slug.urlEncoded()}").parseJson()
-				.getJSONObject("data")
-				.getString("new_url") // "/titles/<id>-<slug>"
-				.substringAfter("/titles/")
-				.substringBefore('/')
-				.substringBefore('-')
-		}.getOrNull()?.nullIfEmpty() ?: return null
+		val segments = link.pathSegments.filter { it.isNotEmpty() }
+		val id = when {
+			segments.size >= 2 && segments[0] == "titles" -> segments[1].substringBefore('-').nullIfEmpty()
+			segments.isNotEmpty() -> runCatchingCancellable {
+				val data = webClient.httpGet("$apiUrl/titles/by-slug/${segments[0].urlEncoded()}").parseJson()
+					.getJSONObject("data")
+				data.optString("title_sqid").nullIfEmpty()
+					?: data.optString("new_url").nullIfEmpty()
+						?.substringAfter("/titles/", "")
+						?.substringBefore('/')
+						?.substringBefore('-')
+						?.nullIfEmpty()
+			}.getOrNull()
+			else -> null
+		} ?: return null
 		return resolver.resolveManga(this, url = id)
 	}
 
@@ -270,6 +276,7 @@ internal abstract class MangaKParser(
 		manga.copy(
 			title = json.optString("name").nullIfEmpty() ?: manga.title,
 			altTitles = json.parseAltTitles().ifEmpty { manga.altTitles },
+			publicUrl = json.optString("url").nullIfEmpty()?.let { "https://$domain$it" } ?: manga.publicUrl,
 			description = json.optString("summary").nullIfEmpty() ?: manga.description,
 			tags = json.parseTags().ifEmpty { manga.tags },
 			authors = authors + artists,
@@ -286,6 +293,9 @@ internal abstract class MangaKParser(
 		val chapters = json.getJSONObject("data").getJSONArray("chapters").mapJSON { it }
 			.distinctBy { it.getString("id") }
 			.asReversed()
+		val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
+			timeZone = TimeZone.getTimeZone("UTC")
+		}
 		val usedIds = HashSet<Long>(chapters.size)
 		return chapters.mapIndexed { index, chapter ->
 			val url = chapter.getString("url")
@@ -325,13 +335,18 @@ internal abstract class MangaKParser(
 		val doc = webClient.httpGet("https://$domain${chapter.url}").parseHtml()
 		val raw = doc.selectFirst("script#__NEXT_DATA__")?.data()
 			?: throw ParseException("Cannot find chapter data", chapter.url)
-		val images = JSONObject(raw)
+		val initialChapter = JSONObject(raw)
 			.getJSONObject("props")
 			.getJSONObject("pageProps")
 			.getJSONObject("initialChapter")
-			.getJSONArray("images")
-		return (0 until images.length()).map { i ->
-			val imageUrl = images.getString(i)
+		val images = initialChapter.optJSONArray("images")?.let { arr ->
+			(0 until arr.length()).mapNotNull { arr.optString(it).nullIfEmpty() }
+		}?.ifEmpty { null }
+			?: initialChapter.optJSONArray("pages")?.let { arr ->
+				(0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("url")?.nullIfEmpty() }
+			}?.ifEmpty { null }
+			?: throw ParseException("Cannot find chapter pages", chapter.url)
+		return images.map { imageUrl ->
 			MangaPage(
 				id = generateUid(imageUrl),
 				url = imageUrl,
@@ -340,6 +355,11 @@ internal abstract class MangaKParser(
 			)
 		}
 	}
+
+	private fun String.toSlug() = lowercase(Locale.US)
+		.replace(SLUG_DROP_REGEX, "")
+		.trim()
+		.replace(WHITESPACE_REGEX, "-")
 
 	private fun Double.toRating() = if (this > 0.0) (this / 5.0).toFloat() else RATING_UNKNOWN
 
@@ -362,6 +382,7 @@ internal abstract class MangaKParser(
 
 		const val MAX_QUERY_LENGTH = 50
 
+		val SLUG_DROP_REGEX = Regex("[^a-z0-9\\s-]")
 		val WHITESPACE_REGEX = Regex("\\s+")
 	}
 }
