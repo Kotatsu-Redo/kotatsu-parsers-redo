@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -24,6 +25,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.ByteString.Companion.decodeHex
 import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
 import java.util.zip.Inflater
 import javax.crypto.Cipher
@@ -31,7 +34,16 @@ import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-internal class VrfSigner {
+internal class VrfSigner(
+    private val context: MangaLoaderContext,
+    private val domainProvider: () -> String,
+) {
+    internal class SiteKeys(
+        val keyId: String,
+        val hmacKeySpec: SecretKeySpec,
+        val aesKeySpec: SecretKeySpec,
+    )
+
     @Volatile
     private var clockOffsetSeconds: Long = 0L
 
@@ -44,12 +56,22 @@ internal class VrfSigner {
             } else {
                 url
             }
-            val signedRequest = signRequest(request, cleanUrl)
-            val response = chain.proceed(signedRequest)
+            var keys = currentKeys()
+            var response = chain.proceed(signRequest(request, cleanUrl, keys))
             if (response.code == 403 || response.code == 401) {
                 if (syncClockFromHeader(response.headers.getDate("Date")?.time)) {
                     response.close()
-                    return@Interceptor chain.proceed(signRequest(request, cleanUrl))
+                    response = chain.proceed(signRequest(request, cleanUrl, keys))
+                }
+            }
+            if (response.code == 403 && response.isKeyError()) {
+                response.close()
+                val refreshed = refreshKeys(chain, keys)
+                if (refreshed != null && refreshed !== keys) {
+                    keys = refreshed
+                    response = chain.proceed(signRequest(request, cleanUrl, keys))
+                } else {
+                    response = chain.proceed(signRequest(request, cleanUrl, keys))
                 }
             }
             response
@@ -58,7 +80,96 @@ internal class VrfSigner {
         }
     }
 
-    private fun signRequest(request: okhttp3.Request, cleanUrl: okhttp3.HttpUrl): okhttp3.Request {
+    private fun okhttp3.Response.isKeyError(): Boolean {
+        val body = runCatching { peekBody(1024L).string() }.getOrNull().orEmpty()
+        return body.contains("key_retired", ignoreCase = true) ||
+            body.contains("invalid_token", ignoreCase = true) ||
+            body.contains("missing_token", ignoreCase = true) ||
+            body.contains("token", ignoreCase = true)
+    }
+
+    private fun refreshKeys(chain: Interceptor.Chain, usedKeys: SiteKeys): SiteKeys? = synchronized(Companion) {
+        siteKeys.takeIf { it !== usedKeys }?.let { return it }
+        val origin = "https://${domainProvider()}"
+        val homeHtml = runCatching {
+            chain.proceed(
+                chain.request().newBuilder()
+                    .url("$origin/")
+                    .get()
+                    .removeHeader("Accept")
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .build(),
+            ).use { res ->
+                if (!res.isSuccessful) return@use null
+                res.body.string()
+            }
+        }.getOrNull() ?: return null
+
+        val polyfillUrl = POLYFILL_REGEX.find(homeHtml)?.value ?: return null
+        val script = buildKeyExtractorScript(polyfillUrl)
+        val raw = runCatching {
+            runBlocking {
+                context.evaluateJs("$origin/", script, KEY_EXTRACT_TIMEOUT_MS)
+            }
+        }.getOrNull() ?: return null
+
+        val unwrapped = (runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull() ?: raw).trim()
+        if (unwrapped.isEmpty() || unwrapped.startsWith(ERROR_SENTINEL)) {
+            return null
+        }
+
+        val json = runCatching { JSONObject(unwrapped) }.getOrNull() ?: return null
+        val prefix = json.optString("prefix").takeIf { it.isNotBlank() } ?: return null
+        val signHex = json.optString("sign").takeIf { it.length == 64 } ?: return null
+        val dataHex = json.optString("data").takeIf { it.length == 64 } ?: return null
+
+        return runCatching {
+            SiteKeys(
+                keyId = prefix,
+                hmacKeySpec = SecretKeySpec(signHex.decodeHex().toByteArray(), "HmacSHA256"),
+                aesKeySpec = SecretKeySpec(dataHex.decodeHex().toByteArray(), "AES"),
+            )
+        }.getOrNull()?.also { siteKeys = it }
+    }
+
+    private fun buildKeyExtractorScript(polyfillUrl: String): String = """
+        (function() {
+            if (window.__mfKeysResult) return window.__mfKeysResult;
+            if (window.__mfKeysError) return '$ERROR_SENTINEL:' + window.__mfKeysError;
+            if (!window.__mfKeysStarted) {
+                window.__mfKeysStarted = true;
+                (async function() {
+                    var origImportKey = SubtleCrypto.prototype.importKey;
+                    try {
+                        var keys = {};
+                        SubtleCrypto.prototype.importKey = function(format, key, algorithm) {
+                            var algName = (algorithm && algorithm.name) ? algorithm.name : String(algorithm);
+                            var buf = key instanceof ArrayBuffer ? new Uint8Array(key) : new Uint8Array(key.buffer || key);
+                            keys[algName] = Array.from(buf, function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+                            return origImportKey.apply(this, arguments);
+                        };
+                        var site = await import(${JSONObject.quote(polyfillUrl)} + '?t=' + Date.now());
+                        var signFn = Object.values(site).find(function(v) { return typeof v === 'function' && v.length === 2; });
+                        var res = await signFn({ url: location.origin + '/api/v2/me' }, function(c) { return c.url; });
+                        var vrf = new URL(res.url, location.origin).searchParams.get('vrf');
+                        var prefix = vrf ? vrf.split('.')[0] : '';
+                        if (prefix && keys['HMAC'] && keys['AES-GCM']) {
+                            window.__mfKeysResult = JSON.stringify({ prefix: prefix, sign: keys['HMAC'], data: keys['AES-GCM'] });
+                        } else {
+                            window.__mfKeysError = 'incomplete:' + prefix + ':' + Object.keys(keys).join(',');
+                        }
+                    } catch (e) {
+                        window.__mfKeysError = String(e);
+                    } finally {
+                        SubtleCrypto.prototype.importKey = origImportKey;
+                    }
+                })();
+            }
+            return null;
+        })()
+    """.trimIndent()
+
+    private fun signRequest(request: okhttp3.Request, cleanUrl: okhttp3.HttpUrl, keys: SiteKeys): okhttp3.Request {
         val pathAndQuery = buildString {
             append(cleanUrl.encodedPath)
             cleanUrl.encodedQuery?.let {
@@ -67,7 +178,7 @@ internal class VrfSigner {
             }
         }
         val signedUrl = cleanUrl.newBuilder()
-            .addQueryParameter("vrf", sign(pathAndQuery))
+            .addQueryParameter("vrf", sign(pathAndQuery, keys))
             .build()
         return request.newBuilder().url(signedUrl).build()
     }
@@ -82,25 +193,38 @@ internal class VrfSigner {
         return false
     }
 
-    fun sign(pathAndQuery: String): String {
+    fun sign(pathAndQuery: String, keys: SiteKeys = currentKeys()): String {
         val nowSeconds = (System.currentTimeMillis() / 1000L) + clockOffsetSeconds
         val bucket = (nowSeconds / TIME_STEP_SECONDS).toString(36)
         val payload = "$bucket\n$pathAndQuery"
         val mac = Mac.getInstance("HmacSHA256").apply {
-            init(HMAC_KEY_SPEC)
+            init(keys.hmacKeySpec)
         }.doFinal(payload.toByteArray(Charsets.UTF_8))
         val macToken = mac.toByteString(0, MAC_BYTE_LENGTH).base64Url().trimEnd('=')
-        return "$KEY_ID.$bucket.$macToken"
+        return "${keys.keyId}.$bucket.$macToken"
     }
 
     companion object {
-        private const val KEY_ID = "2z2"
         private const val TIME_STEP_SECONDS = 600L
         private const val MAC_BYTE_LENGTH = 12
-        private val HMAC_KEY_SPEC = SecretKeySpec(
-            "c5d8326194861d57d9ac8c84685f71541bd11aaa554a9ce905c8a624df0f8af6".decodeHex().toByteArray(),
-            "HmacSHA256",
+        private const val KEY_EXTRACT_TIMEOUT_MS = 20_000L
+        private const val ERROR_SENTINEL = "__MF_KEY_ERR__"
+        private val POLYFILL_REGEX = Regex("""https:[^"'\s]+/polyfill-[^"'\s]+\.js""")
+
+        @Volatile
+        private var siteKeys: SiteKeys = SiteKeys(
+            keyId = "2z2",
+            hmacKeySpec = SecretKeySpec(
+                "c5d8326194861d57d9ac8c84685f71541bd11aaa554a9ce905c8a624df0f8af6".decodeHex().toByteArray(),
+                "HmacSHA256",
+            ),
+            aesKeySpec = SecretKeySpec(
+                "6f79c12352ae8a045b0d675c56f84e7e76a087d56fea1e4f8ac1179fc8e1c635".decodeHex().toByteArray(),
+                "AES",
+            ),
         )
+
+        fun currentKeys(): SiteKeys = siteKeys
     }
 }
 
@@ -119,7 +243,7 @@ internal class ResponseDecryptInterceptor : Interceptor {
         }
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.DECRYPT_MODE, AES_KEY_SPEC, GCMParameterSpec(GCM_TAG_BIT_LENGTH, rawBytes, 0, IV_LENGTH))
+            init(Cipher.DECRYPT_MODE, VrfSigner.currentKeys().aesKeySpec, GCMParameterSpec(GCM_TAG_BIT_LENGTH, rawBytes, 0, IV_LENGTH))
         }
         val compressed = cipher.doFinal(rawBytes, IV_LENGTH, rawBytes.size - IV_LENGTH)
         val jsonBytes = inflateRaw(compressed)
@@ -156,10 +280,6 @@ internal class ResponseDecryptInterceptor : Interceptor {
         private const val GCM_TAG_BYTE_LENGTH = 16
         private const val GCM_TAG_BIT_LENGTH = 128
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val AES_KEY_SPEC = SecretKeySpec(
-            "6f79c12352ae8a045b0d675c56f84e7e76a087d56fea1e4f8ac1179fc8e1c635".decodeHex().toByteArray(),
-            "AES",
-        )
     }
 }
 
@@ -182,7 +302,7 @@ internal abstract class MangaFireParser(
         SortOrder.POPULARITY_MONTH,
     )
 
-    private val vrfSigner = VrfSigner()
+    private val vrfSigner = VrfSigner(context) { domain }
 
     private val apiClient by lazy {
         val newHttpClient = context.httpClient.newBuilder()
@@ -206,8 +326,8 @@ internal abstract class MangaFireParser(
             .build()
     )
 
-    private suspend fun apiGetJsonWithRetry(url: String, maxRetries: Int = 5): org.json.JSONObject {
-        var lastResponse: org.json.JSONObject? = null
+    private suspend fun apiGetJsonWithRetry(url: String, maxRetries: Int = 5): JSONObject {
+        var lastResponse: JSONObject? = null
         repeat(maxRetries) {
             val json = apiClient.httpGet(url).parseJson()
             val code = json.optString("code")
@@ -542,7 +662,7 @@ internal abstract class MangaFireParser(
         return result
     }
 
-    private fun org.json.JSONObject.optNameList(key: String): List<String> =
+    private fun JSONObject.optNameList(key: String): List<String> =
         optJSONArray(key)?.let { arr ->
             (0 until arr.length()).mapNotNull { arr.getJSONObject(it).optString("name").nullIfEmpty() }
         }.orEmpty()
