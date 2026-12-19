@@ -13,7 +13,7 @@ import java.io.File
 import java.util.Random
 import java.util.TreeSet
 
-private const val SITE_DIR = "src/main/kotlin/org/koitharu/kotatsu/parsers/site/"
+internal const val SITE_DIR = "src/main/kotlin/org/koitharu/kotatsu/parsers/site/"
 private const val LIST_LIMIT = 40
 private const val TRIGGER_LIMIT = 5
 private val COMMIT_NAME = Regex("[0-9A-Za-z._/~^-]{1,200}")
@@ -23,6 +23,15 @@ private val PACKAGE_DECLARATION = Regex("""(?m)^\s*package\s+([A-Za-z0-9_.]+)"""
 private val TOP_LEVEL_TYPE = Regex(
 	"""(?m)^(?:(?:public|internal|sealed|abstract|open|final|data|value|enum|annotation|inline)\s+)*(?:class|object|interface)\s+([A-Za-z_][A-Za-z0-9_]*)""",
 )
+
+/**
+ * Whether a change to [path] stays within the parser sources, documentation, and generated summary.
+ * `.github/CODEOWNERS` draws the same line for GitHub: change both together.
+ */
+internal fun isFreeToChange(path: String): Boolean {
+	return (path.startsWith(SITE_DIR) && path.endsWith(".kt")) || path.startsWith("docs/") ||
+		path == "README.md" || path == "CONTRIBUTING.md" || path == ".github/summary.yaml"
+}
 
 /**
  * Decides which sources the live tests are run for: the ones a pull request changes ([comparedWith]) or, when that
@@ -269,24 +278,8 @@ abstract class SelectParserTestsTask : DefaultTask() {
 			?: throw GradleException("git could not tell what changed between $base and HEAD")
 	}
 
-	/**
-	 * Whether a pull request may change the file and still be vouched for by the tests: the Kotlin of a source, a base
-	 * class or a helper of sources, the documentation, which runs nothing, and .github/summary.yaml, which every build
-	 * writes again.
-	 *
-	 * Everything else is either the check itself (the tests, the build, the workflows), so that the results come from
-	 * the pull request's own version of it, or code that every source runs through (core, util, network, the contract).
-	 * The check is for fixing sources and taking broken ones out, and cannot speak for either. Any other file in the
-	 * site directory is no source either (a .gitattributes there could hide a parser's diff on GitHub).
-	 *
-	 * The pull request check fails as soon as this task has written protected.txt, before the sources of the pull
-	 * request run in the tests: the tests run them, and they could rewrite what the summary reads. .github/CODEOWNERS
-	 * draws the same line for GitHub, which reads it from master, out of reach of a pull request that changes this.
-	 */
-	private fun isFreeToChange(path: String): Boolean {
-		return (path.startsWith(SITE_DIR) && path.endsWith(".kt")) || path.startsWith("docs/") ||
-			path == "README.md" || path == "CONTRIBUTING.md" || path == ".github/summary.yaml"
-	}
+	// Uses the shared top-level isFreeToChange(path) so pull-request checks, publish auto-review checks, and
+	// .github/CODEOWNERS draw the exact same boundary.
 
 	private fun isRelevant(path: String): Boolean {
 		return path.startsWith("src/main/") || path.startsWith("src/contract/") ||

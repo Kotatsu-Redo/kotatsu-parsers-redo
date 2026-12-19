@@ -8,8 +8,10 @@ name: Publish parsers bundle
 # uploaded. Only when the code of the sources changed since the last publication: otherwise every app would
 # download the same parsers again, and the run ends without publishing anything, and without an error. A change
 # to the build or the core alone goes out with the next one. When the commit was pushed or merged by the owner,
-# or the run started by them, it goes straight
-# through. For anyone else it waits for a reviewer to approve it. Nothing is tested against the sites here.
+# or the run started by them, it goes straight through. Trusted publishers (currently bubz727) also go straight
+# through for routine parser-source changes, but wait for a reviewer if any core/protected file changed or if
+# deletions, removed sources, or newly @Broken sources exceed the auto-publish limits. For anyone else it waits
+# for a reviewer to approve it. Nothing is tested against the sites here.
 # That is done for every pull request, before it is merged, by pull-request.yml. See docs/BUNDLE.md.
 on:
   push:
@@ -63,6 +65,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       changed: ${{ steps.changed.outputs.changed }}
+      needs_review: ${{ steps.review.outputs.needs_review }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -91,23 +94,42 @@ jobs:
             echo "::notice::The code of the sources is the same as in the last publication, so nothing is published: every app would only download the same parsers again. Anything else this commit changed goes out with the next publication."
           fi
 
+      # Evaluated before any parser test runs parser code: decides whether a trusted non-owner publisher can publish
+      # automatically, or whether the diff since the last publication needs parsers-bundle-review approval.
+      - name: Check whether a trusted publisher needs review
+        id: review
+        if: steps.changed.outputs.changed == 'true'
+        run: |
+          ./gradlew checkPublishReview
+          needs_review=$(cat build/publishReview/needsReview.txt)
+          echo "needs_review=$needs_review" >> "$GITHUB_OUTPUT"
+          if [ -s build/publishReview/reasons.md ]; then
+            cat build/publishReview/reasons.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$needs_review" = true ]; then
+            echo "::notice::Changes since the last publication exceed auto-publish limits; non-owner runs require parsers-bundle-review approval."
+          fi
+
       - name: Check that every source has its parser and text helpers pass
         if: steps.changed.outputs.changed == 'true'
         run: ./gradlew test --tests '*ParsersBundleTest' --tests '*TextChaptersTest'
 
-  # For a run that somebody other than the owner started. The environment is what makes it wait: it has
-  # required reviewers, and nothing here goes on until one of them has approved it from the page of the run.
-  # The owner's own runs leave this job out.
+  # For a run that needs manual confirmation: anyone other than the owner, except trusted publishers (bubz727)
+  # when checkPublishReview confirms the diff since the last publication is a routine parser-source change.
+  # The environment is what makes it wait: it has required reviewers, and nothing here goes on until one of them
+  # has approved it from the page of the run.
   #
-  # Only the first attempt of a run is ever asked about. Started again by somebody other than the owner, a
-  # run publishes nothing, whatever was approved before: what GitHub keeps of earlier attempts (the result of
-  # a job that is not run again, an approval already given) is not something to build a confirmation on.
-  # They start a new run, which is asked about afresh.
+  # Only the first attempt of a run is ever asked about. Started again by somebody other than the owner (or a
+  # trusted publisher on a flagged run), a run publishes nothing, whatever was approved before: what GitHub keeps
+  # of earlier attempts (the result of a job that is not run again, an approval already given) is not something to
+  # build a confirmation on. They start a new run, which is asked about afresh.
   confirm:
     needs: check
     if: >-
       github.ref == 'refs/heads/master' && needs.check.outputs.changed == 'true' &&
-      github.triggering_actor != 'clquwu' && github.run_attempt == 1
+      github.triggering_actor != 'clquwu' &&
+      !(contains(fromJSON('["bubz727"]'), github.triggering_actor) && needs.check.outputs.needs_review == 'false') &&
+      github.run_attempt == 1
     runs-on: ubuntu-latest
     environment: parsers-bundle-review
     permissions:
@@ -129,11 +151,11 @@ jobs:
           fi
 
   # Only what is on master, only once the check above has passed, and only if it found the sources changed since
-  # the last publication. Either the owner started this attempt
-  # of the run, and nobody has to be asked whatever happened in earlier attempts, or somebody else started
-  # the run and a reviewer said yes to this, its first attempt. Anything else publishes nothing: a check that
-  # failed, a run on another branch, a confirmation that was refused or never asked for, a run started again
-  # by somebody other than the owner.
+  # the last publication. Either the owner started this attempt of the run, or a trusted publisher (bubz727)
+  # started it and checkPublishReview confirmed the changes are routine parser-only updates, or somebody else
+  # started the run and a reviewer said yes to this, its first attempt. Anything else publishes nothing: a check
+  # that failed, a run on another branch, a confirmation that was refused or never asked for, or a flagged run
+  # started again by somebody other than the owner.
   #
   # The signing key is a secret of this environment and not of the repository. The environment is set, in the
   # repository's settings, to be used from master alone: a copy of this workflow on another branch, with the
@@ -145,6 +167,7 @@ jobs:
         !cancelled() && github.ref == 'refs/heads/master' && needs.check.result == 'success' &&
         needs.check.outputs.changed == 'true' && (
           github.triggering_actor == 'clquwu' ||
+          (contains(fromJSON('["bubz727"]'), github.triggering_actor) && needs.check.outputs.needs_review == 'false') ||
           (github.run_attempt == 1 && needs.confirm.result == 'success')
         )
       }}

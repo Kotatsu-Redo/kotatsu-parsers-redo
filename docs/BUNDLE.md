@@ -19,8 +19,10 @@ It publishes only when the code of the sources (the `.kt` files under `src/main/
 would download the same parsers again, so the run ends there, green, with a notice. A change to the core, the
 build or the tests alone goes out with the next publication, which is built from all of `master`.
 
-When GitHub names the owner (the one account named in the workflow) as the one who pushed, merged or started
-it, it goes straight through. For anyone else it waits for a reviewer to approve it from the page of the run
+When GitHub names the owner (the account named in the workflow) as the one who pushed, merged or started
+it, it goes straight through. Trusted publishers named in the workflow (currently `bubz727`) also go straight
+through when the diff since the last publication only touches parser sources and stays within the auto-publish
+limits; otherwise, and for anyone else, it waits for a reviewer to approve it from the page of the run
 ("Review deployments"): see [Who is asked to confirm](#who-is-asked-to-confirm). Either way it does two
 things:
 
@@ -85,7 +87,18 @@ Nobody, when the owner starts the run, or starts any run again: the account name
 `confirm` and `publish` jobs of `publish-parsers-bundle.yml`. Change the name there, in both jobs, if that is
 to be somebody else.
 
-A run started by anyone else waits in the `confirm` job. The waiting is done by a GitHub environment: in
+Trusted publishers listed in `publish-parsers-bundle.yml` (currently `bubz727`) also bypass `confirm` when
+`checkPublishReview` sees only routine changes since the last publication. A trusted publisher's run still waits
+for `parsers-bundle-review` approval if any of the following is true since the last publication:
+
+- any file outside the parser sources/docs changed (core, util, network, contract, build, tests, workflows —
+  the same boundary as `.github/CODEOWNERS`);
+- more than 3 files were deleted;
+- more than 3 `@MangaSourceParser` sources were removed;
+- more than 3 sources were newly marked `@Broken`;
+- no prior publication was found in git history to compare against.
+
+A run started by anyone else, or a flagged run started by a trusted publisher, waits in the `confirm` job. The waiting is done by a GitHub environment: in
 Settings > Environments, the one named `parsers-bundle-review` has **Required reviewers** ticked, with whoever
 may approve a publication. Until it has reviewers, such a run stops with an error instead of publishing. Tick
 **Prevent self-review** there if a reviewer who starts a run should not be able to approve it alone.
