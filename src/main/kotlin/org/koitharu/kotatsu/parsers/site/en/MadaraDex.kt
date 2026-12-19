@@ -35,6 +35,7 @@ import org.koitharu.kotatsu.parsers.util.json.getStringOrNull
 import org.koitharu.kotatsu.parsers.util.suspendlazy.suspendLazy
 import java.io.IOException
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
@@ -275,7 +276,7 @@ internal class MadaraDex(context: MangaLoaderContext) :
 		val statusAttr = doc.selectFirst("[data-detail-field='status'] [data-series-status]")
 			?.attrOrNull("data-series-status")
 			?: doc.selectFirst("[data-detail-field='status']")?.textOrNull()
-		val altTitles = doc.select("[data-alternative-titles] bdi")
+		val altTitles = doc.select("[data-alternative-titles] bdi, [data-alternative-preview] bdi")
 			.mapNotNullToSet { it.textOrNull() }
 		val rating = parseRating(
 			doc.selectFirst("[data-rating-value]")?.attrOrNull("data-rating-value")
@@ -431,19 +432,21 @@ internal class MadaraDex(context: MangaLoaderContext) :
 		val imagePrefix = configJson?.getStringOrNull("imagePrefix") ?: DEFAULT_IMAGE_PREFIX
 		val siteKey = configJson?.getStringOrNull("siteKey").orEmpty()
 		val action = configJson?.getStringOrNull("action").orEmpty()
+		val scheme = configJson?.opt("scheme")?.toString().orEmpty()
 		val claim = doc.selectFirst("img[data-mdx-chapter-claim]")?.attrOrNull("data-mdx-chapter-claim")
 			?: throw ParseException("Missing chapter claim", chapterUrl)
-		val refreshUrl = chapterUrl.toHttpUrl().resolve(refreshPath)
+		val chapterHttpUrl = chapterUrl.toHttpUrl()
+		val origin = "${chapterHttpUrl.scheme}://${chapterHttpUrl.host}"
+		val refreshUrl = chapterHttpUrl.resolve(refreshPath)
 			?: "https://$domain$DEFAULT_REFRESH_PATH".toHttpUrl()
 		val publicKey = base64UrlEncode(keys.public.encoded)
 
-		suspend fun access(token: String = "", challenge: String = ""): JSONObject {
+		suspend fun access(step: String, vararg fields: Pair<String, String>): JSONObject {
 			val formBody = FormBody.Builder()
 				.add("chapter_claim", claim)
 				.add("reader_public_key", publicKey)
-				.add("chapter_challenge", challenge)
-				.add("cf-turnstile-response", token)
-				.add("manual_verification", "0")
+				.add("reader_step", step)
+				.apply { fields.forEach { (name, value) -> add(name, value) } }
 				.build()
 
 			val request = Request.Builder()
@@ -451,7 +454,7 @@ internal class MadaraDex(context: MangaLoaderContext) :
 				.post(formBody)
 				.tag(MangaSource::class.java, source)
 				.headers(getRequestHeaders())
-				.header("Origin", "https://$domain")
+				.header("Origin", origin)
 				.header("Referer", chapterUrl)
 				.header("Accept", "*/*")
 				.header("Sec-Fetch-Dest", "empty")
@@ -461,7 +464,7 @@ internal class MadaraDex(context: MangaLoaderContext) :
 
 			return context.httpClient.newCall(request).await().use { response ->
 				val isJson = response.body.contentType()?.subtype == "json"
-				// The Turnstile challenge comes as a JSON 403
+				// A refused grant comes as a JSON 403
 				if (!response.isSuccessful && (response.code != 403 || !isJson)) {
 					if (response.code == 403) {
 						context.requestCloudflareVerification(this, chapterUrl)
@@ -474,73 +477,90 @@ internal class MadaraDex(context: MangaLoaderContext) :
 			}
 		}
 
-		var result = access()
-		val challenge = result.optJSONObject("data")?.getStringOrNull("challenge")
-		if (result.optJSONObject("data")?.getBooleanOrDefault("verificationRequired", false) == true &&
-			!challenge.isNullOrBlank()
-		) {
-			val token = if (siteKey.isNotBlank()) {
-				solveTurnstile(chapterUrl, siteKey, action, challenge)
+		// A refused proof gets one fresh challenge, as the site's reader does
+		repeat(2) { attempt ->
+			val begin = access("challenge", "manual_verification" to if (attempt > 0) "1" else "0")
+				.optJSONObject("data")
+			val challenge = begin?.getStringOrNull("challenge")?.takeIf { it.isNotBlank() }
+				?: throw IOException(ERROR_ACCESS_REFUSED)
+			val signature = sign(CHALLENGE_LABEL, origin, claim, challenge)
+			val token = if (begin.getBooleanOrDefault("turnstileRequired", false)) {
+				val cData = base64UrlEncode(
+					MessageDigest.getInstance("SHA-256").digest(signature.toByteArray(Charsets.UTF_8)),
+				)
+				val solved = if (siteKey.isNotBlank()) {
+					solveTurnstile(chapterUrl, siteKey, action, cData)
+				} else {
+					null
+				}
+				solved ?: context.requestCloudflareVerification(this, chapterUrl)
+			} else {
+				""
+			}
+
+			val result = access(
+				"grant",
+				"chapter_challenge" to challenge,
+				"reader_signature" to signature,
+				"cf-turnstile-response" to token,
+			)
+			val rawData = result.optJSONObject("data")
+			if (rawData?.getBooleanOrDefault("retryChallenge", false) == true && attempt == 0) {
+				return@repeat
+			}
+			val schemeMatches = scheme.isBlank() || rawData?.opt("scheme")?.toString() == scheme
+			val data = rawData?.takeIf { result.getBooleanOrDefault("success", false) && schemeMatches }
+				?: throw IOException(ERROR_ACCESS_REFUSED)
+			val grantToken = data.getStringOrNull("grant")
+				?: throw ParseException("Missing grant token", chapterUrl)
+			val grantId = grantToken.split('.').getOrNull(1)?.takeIf { it.isNotBlank() }
+				?: throw ParseException("Invalid grant format", chapterUrl)
+			val serverTime = data.getLongOrDefault("serverTime", 0L)
+			val expiresAt = data.getLongOrDefault("expiresAt", 0L)
+			val pagesArray = data.optJSONArray("pages")
+				?: throw ParseException("Missing pages manifest", chapterUrl)
+
+			val pages = ArrayList<Pair<String, String>>(pagesArray.length())
+			for (i in 0 until pagesArray.length()) {
+				val item = pagesArray.optJSONArray(i) ?: continue
+				if (item.length() < 2) continue
+				val path = item.optString(0)
+				val ticket = item.optString(1)
+				if (path.isNotBlank() && ticket.isNotBlank()) {
+					pages.add(path to ticket)
+				}
+			}
+			if (pages.isEmpty()) {
+				throw ParseException("No images in chapter manifest", chapterUrl)
+			}
+
+			val cipherObj = data.optJSONObject("cipher")
+			val cipherRevision = cipherObj?.getStringOrNull("revision")?.takeIf { it.isNotBlank() }
+			val cipherRevisionProof = cipherObj?.getStringOrNull("revisionProof")?.takeIf { it.isNotBlank() }
+			val cipherTicketsArr = cipherObj?.optJSONArray("tickets")
+			val cipherTickets = if (cipherRevision != null && cipherRevisionProof != null &&
+				cipherTicketsArr != null && cipherTicketsArr.length() == pages.size
+			) {
+				List(cipherTicketsArr.length()) { idx -> cipherTicketsArr.optString(idx) }
+					.takeIf { tickets -> tickets.all { it.isNotBlank() } }
 			} else {
 				null
 			}
-			if (token != null) {
-				result = access(token, challenge)
-			} else {
-				context.requestCloudflareVerification(this, chapterUrl)
-			}
-		}
 
-		val data = result.optJSONObject("data")?.takeIf { result.getBooleanOrDefault("success", false) }
-			?: throw IOException(ERROR_ACCESS_REFUSED)
-		val grantToken = data.getStringOrNull("grant")
-			?: throw ParseException("Missing grant token", chapterUrl)
-		val grantId = grantToken.split('.').getOrNull(1)?.takeIf { it.isNotBlank() }
-			?: throw ParseException("Invalid grant format", chapterUrl)
-		val serverTime = data.getLongOrDefault("serverTime", 0L)
-		val expiresAt = data.getLongOrDefault("expiresAt", 0L)
-		val pagesArray = data.optJSONArray("pages")
-			?: throw ParseException("Missing pages manifest", chapterUrl)
-
-		val pages = ArrayList<Pair<String, String>>(pagesArray.length())
-		for (i in 0 until pagesArray.length()) {
-			val item = pagesArray.optJSONArray(i) ?: continue
-			if (item.length() < 2) continue
-			val path = item.optString(0)
-			val ticket = item.optString(1)
-			if (path.isNotBlank() && ticket.isNotBlank()) {
-				pages.add(path to ticket)
-			}
+			return Grant(
+				chapterUrl = chapterUrl,
+				imagePrefix = imagePrefix,
+				token = grantToken,
+				id = grantId,
+				serverTime = serverTime,
+				expiresAt = expiresAt,
+				pages = pages,
+				cipherRevision = cipherRevision.takeIf { cipherTickets != null },
+				cipherRevisionProof = cipherRevisionProof.takeIf { cipherTickets != null },
+				cipherTickets = cipherTickets,
+			).also { grants.put(chapterUrl, it) }
 		}
-		if (pages.isEmpty()) {
-			throw ParseException("No images in chapter manifest", chapterUrl)
-		}
-
-		val cipherObj = data.optJSONObject("cipher")
-		val cipherRevision = cipherObj?.getStringOrNull("revision")?.takeIf { it.isNotBlank() }
-		val cipherRevisionProof = cipherObj?.getStringOrNull("revisionProof")?.takeIf { it.isNotBlank() }
-		val cipherTicketsArr = cipherObj?.optJSONArray("tickets")
-		val cipherTickets = if (cipherRevision != null && cipherRevisionProof != null &&
-			cipherTicketsArr != null && cipherTicketsArr.length() == pages.size
-		) {
-			List(cipherTicketsArr.length()) { idx -> cipherTicketsArr.optString(idx) }
-				.takeIf { tickets -> tickets.all { it.isNotBlank() } }
-		} else {
-			null
-		}
-
-		return Grant(
-			chapterUrl = chapterUrl,
-			imagePrefix = imagePrefix,
-			token = grantToken,
-			id = grantId,
-			serverTime = serverTime,
-			expiresAt = expiresAt,
-			pages = pages,
-			cipherRevision = cipherRevision.takeIf { cipherTickets != null },
-			cipherRevisionProof = cipherRevisionProof.takeIf { cipherTickets != null },
-			cipherTickets = cipherTickets,
-		).also { grants.put(chapterUrl, it) }
+		throw IOException(ERROR_ACCESS_REFUSED)
 	}
 
 	private fun parseProtectionConfigJson(doc: Document): JSONObject? {
@@ -751,21 +771,21 @@ internal class MadaraDex(context: MangaLoaderContext) :
 		val timestamp = now.toString()
 		val nonceBytes = ByteArray(12).also(secureRandom::nextBytes)
 		val nonce = nonceBytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
-		val payload = buildString {
-			append(label)
-			append('|').append(id)
-			append('|').append(timestamp)
-			append('|').append(nonce)
-			append('|').append(path)
-			if (asset != null) {
-				append('|').append(asset)
-			}
+		val signature = if (asset != null) {
+			sign(label, id, timestamp, nonce, path, asset)
+		} else {
+			sign(label, id, timestamp, nonce, path)
 		}
+		return "$timestamp.$nonce.$ticket.$signature"
+	}
+
+	private fun sign(vararg parts: Any): String {
+		val payload = parts.joinToString("|")
 		val signature = Signature.getInstance("SHA256withECDSA").apply {
 			initSign(keys.private)
 			update(payload.toByteArray(Charsets.UTF_8))
 		}.sign()
-		return "$timestamp.$nonce.$ticket.${base64UrlEncode(signature)}"
+		return base64UrlEncode(signature)
 	}
 
 	private fun base64UrlEncode(bytes: ByteArray): String =
@@ -836,6 +856,7 @@ internal class MadaraDex(context: MangaLoaderContext) :
 		const val CIPHER_PREFIX = "/mdx-reader-cipher/v1/"
 		const val PROOF_LABEL_CIPHER = "reader-cipher-key-v1"
 		const val PROOF_LABEL_DIRECT = "reader-image-v1"
+		const val CHALLENGE_LABEL = "reader-document-challenge-v1"
 		const val IV_SIZE = 12
 		const val TURNSTILE_TIMEOUT_MS = 25_000L
 		const val TURNSTILE_ERROR_SENTINEL = "__MDX_TURNSTILE_ERR__"
