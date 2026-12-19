@@ -94,11 +94,11 @@ internal class VrfSigner {
     }
 
     companion object {
-        private const val KEY_ID = "utl"
+        private const val KEY_ID = "2z2"
         private const val TIME_STEP_SECONDS = 600L
         private const val MAC_BYTE_LENGTH = 12
         private val HMAC_KEY_SPEC = SecretKeySpec(
-            "094a0f89c9824dc1c39867de5ad376c0173f4f48554d3bed808732de70132e96".decodeHex().toByteArray(),
+            "c5d8326194861d57d9ac8c84685f71541bd11aaa554a9ce905c8a624df0f8af6".decodeHex().toByteArray(),
             "HmacSHA256",
         )
     }
@@ -157,7 +157,7 @@ internal class ResponseDecryptInterceptor : Interceptor {
         private const val GCM_TAG_BIT_LENGTH = 128
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val AES_KEY_SPEC = SecretKeySpec(
-            "b60ceae8b003f9d2e44e28cd96bc90b041c675b05a2062bbad46032ee2783ec7".decodeHex().toByteArray(),
+            "6f79c12352ae8a045b0d675c56f84e7e76a087d56fea1e4f8ac1179fc8e1c635".decodeHex().toByteArray(),
             "AES",
         )
     }
