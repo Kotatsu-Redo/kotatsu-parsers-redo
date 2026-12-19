@@ -1,28 +1,48 @@
 package org.koitharu.kotatsu.parsers.site.mangahub
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.config.ConfigKey
 import org.koitharu.kotatsu.parsers.core.PagedMangaParser
 import org.koitharu.kotatsu.parsers.exception.ParseException
 import org.koitharu.kotatsu.parsers.model.*
 import org.koitharu.kotatsu.parsers.util.*
-import java.text.SimpleDateFormat
+import org.koitharu.kotatsu.parsers.util.json.getStringOrNull
+import org.koitharu.kotatsu.parsers.util.suspendlazy.suspendLazy
+import java.net.URLEncoder
+import java.security.GeneralSecurityException
+import java.time.Instant
+import java.util.Base64
 import java.util.EnumSet
-import java.util.LinkedHashSet
 import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlin.random.Random
 
 internal abstract class MangaHubParser(
 	context: MangaLoaderContext,
 	source: MangaParserSource,
-	private val siteDomain: String,
+	siteDomain: String,
 	private val mangaSource: String,
 ) : PagedMangaParser(context, source, pageSize = PAGE_SIZE) {
 
 	override val configKeyDomain = ConfigKey.Domain(siteDomain)
+
+	private val availableTags = suspendLazy(initializer = ::fetchAvailableTags)
+	private val refreshMutex = Mutex()
+	@Volatile
+	private var apiKey: String = context.cookieJar.getCookies(domain)
+		.firstOrNull { it.name == "mhub_access" && it.value.isNotEmpty() }
+		?.value
+		?: generateRandomKey()
 
 	override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
 		super.onCreateConfig(keys)
@@ -40,38 +60,39 @@ internal abstract class MangaHubParser(
 		get() = MangaListFilterCapabilities(
 			isSearchSupported = true,
 			isSearchWithFiltersSupported = true,
-			isMultipleTagsSupported = true,
+			isMultipleTagsSupported = false,
 		)
 
 	override suspend fun getFilterOptions() = MangaListFilterOptions(
-		availableTags = TAGS.mapTo(LinkedHashSet(TAGS.size)) { (title, key) ->
-			MangaTag(
-				key = key,
-				title = title,
-				source = source,
-			)
-		},
+		availableTags = availableTags.get(),
+		availableStates = EnumSet.of(MangaState.FINISHED),
+		availableContentRating = EnumSet.of(ContentRating.SAFE),
 	)
 
 	override fun getRequestHeaders(): Headers = super.getRequestHeaders().newBuilder()
-		.add("Referer", "https://$domain/")
-		.add("Origin", "https://$domain")
-		.add("Accept", "application/json, text/plain, */*")
+		.set("Referer", "https://$domain/")
+		.set("Origin", "https://$domain")
+		.set("Accept-Language", "en-US,en;q=0.5")
+		.set("DNT", "1")
 		.build()
+
+	private val graphqlEndpoint: String
+		get() = "https://$domain/graphql"
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
 		val query = filter.query?.trim().orEmpty()
-		val genre = filter.tags
-			.map { it.key.trim() }
-			.filter { it.isNotEmpty() }
-			.joinToString(",")
-			.ifEmpty { "all" }
-		val orderParam = when (order) {
-			SortOrder.UPDATED -> "LATEST"
-			SortOrder.ALPHABETICAL -> "ALPHABET"
-			SortOrder.NEWEST -> "NEW"
-			else -> "POPULAR"
+		val genre = filter.tags.oneOrThrowIfMany()?.key?.trim().orEmpty().ifEmpty { "all" }
+		val orderParam = if (MangaState.FINISHED in filter.states) {
+			"COMPLETED"
+		} else {
+			when (order) {
+				SortOrder.UPDATED -> "LATEST"
+				SortOrder.ALPHABETICAL -> "ALPHABET"
+				SortOrder.NEWEST -> "NEW"
+				else -> "POPULAR"
+			}
 		}
+		val hideNsfw = ContentRating.SAFE in filter.contentRating
 
 		val data = postGraphQl(
 			query = searchQuery(
@@ -79,6 +100,7 @@ internal abstract class MangaHubParser(
 				query = query,
 				genre = genre,
 				order = orderParam,
+				hideNsfw = hideNsfw,
 				page = page,
 			),
 			refreshUrl = null,
@@ -88,23 +110,13 @@ internal abstract class MangaHubParser(
 			?.optJSONArray("rows")
 			?: JSONArray()
 
-		val seenSignatures = LinkedHashSet<String>(rows.length())
 		val mangas = ArrayList<Manga>(rows.length())
-
 		for (i in 0 until rows.length()) {
 			val item = rows.optJSONObject(i) ?: continue
-			val slug = item.optString("slug").takeIf { it.isNotBlank() } ?: continue
-			val title = item.optString("title").takeIf { it.isNotBlank() } ?: continue
-			val signature = buildString {
-				append(item.optString("author"))
-				append(item.opt("latestChapter")?.toString().orEmpty())
-				append(item.optString("genres"))
-			}
-			if (!seenSignatures.add(signature)) {
-				continue
-			}
+			val slug = item.getStringOrNull("slug")?.trim()?.nullIfEmpty() ?: continue
+			val title = item.getStringOrNull("title")?.trim()?.nullIfEmpty() ?: continue
 			val relativeUrl = "/manga/$slug"
-			val coverPath = item.optString("image").trim().trimStart('/')
+			val coverPath = item.getStringOrNull("image")?.trim()?.trimStart('/').orEmpty()
 			val coverUrl = if (coverPath.isBlank()) null else "$THUMB_CDN/$coverPath"
 			mangas += Manga(
 				id = generateUid(relativeUrl),
@@ -125,44 +137,61 @@ internal abstract class MangaHubParser(
 		return mangas
 	}
 
+	private suspend fun fetchAvailableTags(): Set<MangaTag> {
+		val data = postGraphQl(query = GENRES_QUERY, refreshUrl = null)
+		val genres = data.optJSONArray("genres") ?: return emptySet()
+		val result = ArrayList<MangaTag>(genres.length())
+		for (i in 0 until genres.length()) {
+			val item = genres.optJSONObject(i) ?: continue
+			val slug = item.getStringOrNull("slug")?.trim()?.nullIfEmpty() ?: continue
+			val title = item.getStringOrNull("title")?.trim()?.toTitleCase(sourceLocale)?.nullIfEmpty() ?: continue
+			result.add(MangaTag(key = slug, title = title, source = source))
+		}
+		result.sortBy { it.title }
+		return result.toSet()
+	}
+
 	override suspend fun getDetails(manga: Manga): Manga {
-		val slug = manga.url.substringAfterLast('/')
+		val slug = manga.url.removeSuffix("/").substringAfterLast('/')
 		val mangaPublicUrl = manga.url.toAbsoluteUrl(domain)
 
 		val detailsData = postGraphQl(
-			query = mangaDetailsQuery(mangaSource = mangaSource, slug = slug),
-			refreshUrl = mangaPublicUrl,
-		)
-		val chapterData = postGraphQl(
-			query = mangaChapterListQuery(mangaSource = mangaSource, slug = slug),
+			query = mangaQuery(mangaSource = mangaSource, slug = slug),
 			refreshUrl = mangaPublicUrl,
 		)
 
 		val rawManga = detailsData.optJSONObject("manga")
-		val rawChapters = chapterData.optJSONObject("manga")
-			?.optJSONArray("chapters")
-			?: JSONArray()
+			?: throw ParseException("Missing manga details", mangaPublicUrl)
+		val rawChapters = rawManga.optJSONArray("chapters") ?: JSONArray()
 
-		val title = rawManga?.optString("title").takeUnless { it.isNullOrBlank() } ?: manga.title
-		val coverPath = rawManga?.optString("image").orEmpty().trim().trimStart('/')
+		val title = rawManga.getStringOrNull("title")?.trim()?.nullIfEmpty() ?: manga.title
+		val coverPath = rawManga.getStringOrNull("image")?.trim()?.trimStart('/').orEmpty()
 		val coverUrl = if (coverPath.isBlank()) manga.coverUrl else "$THUMB_CDN/$coverPath"
-		val status = when (rawManga?.optString("status")?.lowercase(Locale.ROOT)) {
+		val status = when (rawManga.getStringOrNull("status")?.lowercase(Locale.ROOT)) {
 			"ongoing" -> MangaState.ONGOING
 			"completed" -> MangaState.FINISHED
 			else -> manga.state
 		}
 
-		val tags = rawManga?.optString("genres")
+		val cachedTagsByTitle = availableTags.peek()
+			?.associateBy { it.title.lowercase(Locale.ROOT) }
+			.orEmpty()
+		val tags = rawManga.getStringOrNull("genres")
 			?.split(',')
 			.orEmpty()
-			.mapNotNull { raw ->
-				val name = raw.trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-				MangaTag(
-					key = name.lowercase(Locale.ROOT).replace("[^a-z0-9]+".toRegex(), "-").trim('-'),
+			.mapNotNullToSet { raw ->
+				val name = raw.trim().toTitleCase(sourceLocale).nullIfEmpty() ?: return@mapNotNullToSet null
+				cachedTagsByTitle[name.lowercase(Locale.ROOT)] ?: MangaTag(
+					key = name.lowercase(Locale.ROOT).replace(NON_ALNUM_REGEX, "-").trim('-'),
 					title = name,
 					source = source,
 				)
-			}.toSet()
+			}
+
+		val altTitles = rawManga.getStringOrNull("alternativeTitle")
+			?.split(';')
+			?.mapNotNullToSet { it.trim().nullIfEmpty() }
+			.orEmpty()
 
 		val chapters = ArrayList<MangaChapter>(rawChapters.length())
 		for (i in 0 until rawChapters.length()) {
@@ -170,16 +199,14 @@ internal abstract class MangaHubParser(
 			val chapterNumber = chapter.optDouble("number", Double.NaN)
 				.takeUnless(Double::isNaN)?.toFloat() ?: continue
 			val numberText = chapterNumber.toNumberText()
-			val titleText = chapter.optString("title").trim()
-			val chapterTitle = if (titleText.isBlank()) {
-				"Chapter $numberText"
-			} else if (titleText.contains(numberText)) {
-				titleText
-			} else {
-				"Chapter $numberText - $titleText"
+			val titleText = chapter.getStringOrNull("title")?.trim()?.replace(SPACE_REGEX, " ").orEmpty()
+			val chapterTitle = when {
+				titleText.contains(numberText) -> titleText
+				titleText.isNotBlank() -> "Chapter $numberText - $titleText"
+				else -> "Chapter $numberText"
 			}
-			val chapterUrl = "$slug$CHAPTER_URL_DELIMITER$chapterNumber"
-			val chapterDate = DATE_FORMAT.parseSafe(chapter.optString("date"))
+			val chapterUrl = "/chapter/$slug/chapter-$chapterNumber"
+			val chapterDate = parseInstant(chapter.getStringOrNull("date"))
 			chapters += MangaChapter(
 				id = generateUid(chapterUrl),
 				title = chapterTitle,
@@ -194,22 +221,9 @@ internal abstract class MangaHubParser(
 		}
 		chapters.sortBy { it.number }
 
-		val description = buildString {
-			rawManga?.optString("description")
-				?.takeIf { it.isNotBlank() }
-				?.let(::append)
-			rawManga?.optString("alternativeTitle")
-				?.takeIf { it.isNotBlank() }
-				?.let { alt ->
-					if (isNotBlank()) append("\n\n")
-					append("Alternative Name: ")
-					append(alt)
-				}
-		}.ifBlank { manga.description }
-
-		val authors = linkedSetOf<String>().apply {
-			rawManga?.optString("author")?.takeIf { it.isNotBlank() }?.let(::add)
-			rawManga?.optString("artist")?.takeIf { it.isNotBlank() }?.let(::add)
+		val authors = buildSet {
+			rawManga.getStringOrNull("author")?.trim()?.nullIfEmpty()?.let(::add)
+			rawManga.getStringOrNull("artist")?.trim()?.nullIfEmpty()?.let(::add)
 		}
 
 		return manga.copy(
@@ -217,23 +231,17 @@ internal abstract class MangaHubParser(
 			publicUrl = mangaPublicUrl,
 			coverUrl = coverUrl,
 			largeCoverUrl = coverUrl,
-			description = description,
+			description = rawManga.getStringOrNull("description")?.trim()?.nullIfEmpty() ?: manga.description,
+			altTitles = altTitles,
 			state = status,
 			authors = if (authors.isEmpty()) manga.authors else authors,
-			tags = if (tags.isNullOrEmpty()) manga.tags else tags,
+			tags = if (tags.isEmpty()) manga.tags else tags,
 			chapters = chapters,
 		)
 	}
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-		val splitIndex = chapter.url.indexOf(CHAPTER_URL_DELIMITER)
-		if (splitIndex < 1) {
-			return emptyList()
-		}
-		val slug = chapter.url.substring(0, splitIndex)
-		val chapterNumber = chapter.url.substring(splitIndex + CHAPTER_URL_DELIMITER.length).toFloatOrNull()
-			?: return emptyList()
-
+		val (slug, chapterNumber) = parseChapterSlugAndNumber(chapter.url) ?: return emptyList()
 		val refreshUrl = "https://$domain/chapter/$slug/chapter-${chapterNumber.toNumberText()}"
 		val data = postGraphQl(
 			query = pagesQuery(
@@ -244,131 +252,244 @@ internal abstract class MangaHubParser(
 			refreshUrl = refreshUrl,
 		)
 		val chapterObj = data.optJSONObject("chapter") ?: return emptyList()
-		val pagesRaw = chapterObj.optString("pages").takeIf { it.isNotBlank() } ?: return emptyList()
-		val pagesJson = runCatching { JSONObject(pagesRaw) }.getOrNull() ?: return emptyList()
-		val pagePrefix = pagesJson.optString("p").trim().trimStart('/')
-		val images = pagesJson.optJSONArray("i") ?: JSONArray()
+		val pagesRaw = chapterObj.getStringOrNull("pages")?.nullIfEmpty() ?: return emptyList()
+		val pagesString = if (pagesRaw.startsWith("enc:v1")) {
+			decryptPages(pagesRaw)
+		} else {
+			pagesRaw
+		}
 
-		val pages = ArrayList<MangaPage>(images.length())
-		for (i in 0 until images.length()) {
-			val image = images.optString(i).trim().trimStart('/')
-			if (image.isEmpty()) continue
-			val imageUrl = "$IMG_CDN/$pagePrefix$image"
-			pages += MangaPage(
-				id = generateUid(imageUrl),
-				url = imageUrl,
+		val mangaId = chapterObj.optInt("mangaID", -1)
+		if (mangaId >= 0) {
+			val nowMs = System.currentTimeMillis().toString()
+			val recently = JSONObject().put(
+				nowMs,
+				JSONObject()
+					.put("mangaID", mangaId)
+					.put("number", chapterObj.optDouble("number", chapterNumber.toDouble())),
+			).toString()
+			val encoded = URLEncoder.encode(recently, "UTF-8")
+			context.cookieJar.insertCookies(domain, "recently=$encoded")
+		}
+
+		val pagePaths = parsePagePaths(pagesString)
+		return pagePaths.mapIndexed { index, path ->
+			val url = if (path.startsWith("http://") || path.startsWith("https://")) {
+				path
+			} else {
+				"$IMG_CDN/${path.trimStart('/')}"
+			}
+			MangaPage(
+				id = generateUid("${chapter.url}#$index"),
+				url = url,
 				preview = null,
 				source = source,
 			)
 		}
-		return pages
+	}
+
+	private fun parseChapterSlugAndNumber(chapterUrl: String): Pair<String, Float>? {
+		if (chapterUrl.contains(LEGACY_DELIMITER)) {
+			val parts = chapterUrl.split(LEGACY_DELIMITER, limit = 2)
+			val slug = parts.getOrNull(0)?.nullIfEmpty() ?: return null
+			val num = parts.getOrNull(1)?.toFloatOrNull() ?: return null
+			return slug to num
+		}
+		val segments = chapterUrl.trim('/').split('/')
+		val slug = segments.getOrNull(1)?.nullIfEmpty() ?: return null
+		val num = segments.getOrNull(2)?.substringAfter("chapter-")?.toFloatOrNull() ?: return null
+		return slug to num
+	}
+
+	private fun parsePagePaths(pagesString: String): List<String> {
+		val parsed = runCatching { JSONTokener(pagesString).nextValue() }.getOrNull() ?: return emptyList()
+		return when (parsed) {
+			is JSONObject -> {
+				if (parsed.has("i")) {
+					val prefix = parsed.optString("p").trim().trimStart('/')
+					val arr = parsed.optJSONArray("i") ?: return emptyList()
+					List(arr.length()) { idx -> "$prefix${arr.optString(idx).trim().trimStart('/')}" }
+						.filter { it.isNotBlank() }
+				} else {
+					val keys = parsed.keys().asSequence().toList()
+					keys.mapNotNull { key -> parsed.optString(key).trim().nullIfEmpty() }
+				}
+			}
+			is JSONArray -> {
+				List(parsed.length()) { idx -> parsed.optString(idx).trim() }
+					.filter { it.isNotBlank() }
+			}
+			else -> emptyList()
+		}
+	}
+
+	private suspend fun decryptPages(pages: String): String {
+		val cryptoUrl = "https://$domain/api/chapter-crypto"
+		val cryptoJson = webClient.httpGet(cryptoUrl, getApiHeaders()).parseJson()
+		val parts = pages.split(':')
+		if (parts.size < 6) {
+			throw ParseException("Invalid encrypted pages format", cryptoUrl)
+		}
+		val keyId = parts[2]
+		val iv = parts[3]
+		val authTag = parts[4]
+		val ciphertext = parts[5]
+
+		val keysObj = cryptoJson.optJSONObject("keys")
+		val keyData = keysObj?.getStringOrNull(keyId)
+			?: cryptoJson.getStringOrNull("key")?.takeIf {
+				val respKeyId = cryptoJson.getStringOrNull("keyId")
+				respKeyId == null || respKeyId == keyId
+			}
+			?: throw GeneralSecurityException("Key not found for keyId: $keyId")
+
+		val decoder = Base64.getUrlDecoder()
+		val keyBytes = decoder.decode(keyData)
+		val ivBytes = decoder.decode(iv)
+		val authTagBytes = decoder.decode(authTag)
+		val cipherBytes = decoder.decode(ciphertext)
+
+		val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+			init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, ivBytes))
+		}
+		return cipher.doFinal(cipherBytes + authTagBytes).decodeToString()
 	}
 
 	private suspend fun postGraphQl(query: String, refreshUrl: String?): JSONObject {
-		var mhubAccess = ensureMhubAccessCookie(refreshUrl)
-		repeat(2) { attempt ->
-			val payload = JSONObject().put("query", query)
-			val response = webClient.httpPost(
-				GRAPHQL_ENDPOINT.toHttpUrl(),
-				payload,
-				getGraphQlHeaders(mhubAccess),
-			).parseJson()
-
-			val errors = response.optJSONArray("errors")
-			if (errors == null || errors.length() == 0) {
-				return response.optJSONObject("data")
-					?: throw ParseException("MangaHub API response has no data", GRAPHQL_ENDPOINT)
-			}
-
-			val message = buildString {
-				for (i in 0 until errors.length()) {
-					val item = errors.optJSONObject(i)
-					val text = item?.optString("message").orEmpty()
-					if (text.isBlank()) continue
-					if (isNotBlank()) append('\n')
-					append(text)
-				}
-			}.ifBlank { errors.toString() }
-
-			val isRecoverable = message.contains("rate limit", ignoreCase = true) ||
-				message.contains("api key", ignoreCase = true) ||
-				message.contains("mhub_access", ignoreCase = true)
-
-			if (attempt == 0 && isRecoverable) {
-				refreshMhubAccessCookie(refreshUrl)
-				mhubAccess = ensureMhubAccessCookie(refreshUrl)
-				return@repeat
-			}
-			throw ParseException(message, GRAPHQL_ENDPOINT)
+		val first = executeGraphQl(query)
+		first.data?.let { return it }
+		val firstErr = first.errorMessage ?: "MangaHub API request failed"
+		if (!API_ERROR_REGEX.containsMatchIn(firstErr)) {
+			throw ParseException(firstErr, graphqlEndpoint)
 		}
-		throw ParseException("MangaHub API request failed", GRAPHQL_ENDPOINT)
+
+		val oldKey = apiKey
+		refreshApiKey(refreshUrl, oldKey)
+		if (apiKey != oldKey) {
+			val second = executeGraphQl(query)
+			second.data?.let { return it }
+			val secondErr = second.errorMessage ?: firstErr
+			if (!API_ERROR_REGEX.containsMatchIn(secondErr)) {
+				throw ParseException(secondErr, graphqlEndpoint)
+			}
+		}
+
+		apiKey = generateRandomKey()
+		val third = executeGraphQl(query)
+		third.data?.let { return it }
+		throw ParseException(third.errorMessage ?: firstErr, graphqlEndpoint)
 	}
 
-	private fun getGraphQlHeaders(mhubAccess: String): Headers = getRequestHeaders().newBuilder()
+	private suspend fun executeGraphQl(query: String): GraphQlResult {
+		context.cookieJar.insertCookies(domain, "mhub_access=$apiKey")
+		val payload = JSONObject().put("query", query)
+		val response = webClient.httpPost(
+			graphqlEndpoint.toHttpUrl(),
+			payload,
+			getApiHeaders(),
+		).parseJson()
+
+		val errors = response.optJSONArray("errors")
+		if (errors == null || errors.length() == 0) {
+			val data = response.optJSONObject("data")
+			return if (data != null) {
+				GraphQlResult(data = data, errorMessage = null)
+			} else {
+				GraphQlResult(data = null, errorMessage = "MangaHub API response has no data")
+			}
+		}
+
+		val message = buildString {
+			for (i in 0 until errors.length()) {
+				val text = errors.optJSONObject(i)?.optString("message").orEmpty()
+				if (text.isBlank()) continue
+				if (isNotBlank()) append('\n')
+				append(text)
+			}
+		}.ifBlank { errors.toString() }
+		return GraphQlResult(data = null, errorMessage = message)
+	}
+
+	private suspend fun refreshApiKey(refreshUrl: String?, oldKey: String) = refreshMutex.withLock {
+		if (apiKey != oldKey) return@withLock
+		val targetUrl = (refreshUrl?.takeIf { it.isNotBlank() }
+			?: "https://$domain/chapter/martial-peak/chapter-${Random.nextInt(1000, 3000)}").toHttpUrl()
+		val slug = targetUrl.pathSegments.getOrNull(1)
+		val referer = if (!slug.isNullOrBlank()) "https://$domain/manga/$slug" else "https://$domain/"
+		val headers = getRequestHeaders().newBuilder()
+			.set("Referer", referer)
+			.build()
+
+		val noRedirectClient = context.httpClient.newBuilder()
+			.followRedirects(false)
+			.build()
+
+		for (attempt in 1..2) {
+			val urlStr = if (attempt == 1) "$targetUrl?reloadKey=1" else targetUrl.toString()
+			val req = Request.Builder()
+				.url(urlStr)
+				.get()
+				.tag(MangaSource::class.java, source)
+				.headers(headers)
+				.build()
+			val returnedKey = runCatchingCancellable {
+				noRedirectClient.newCall(req).await().use { res ->
+					res.headers("Set-Cookie")
+						.firstNotNullOfOrNull { API_COOKIE_REGEX.find(it)?.groupValues?.get(1) }
+				}
+			}.getOrNull()
+
+			if (!returnedKey.isNullOrEmpty() && returnedKey != oldKey) {
+				apiKey = returnedKey
+				context.cookieJar.insertCookies(domain, "mhub_access=$returnedKey")
+				return@withLock
+			}
+		}
+	}
+
+	private fun getApiHeaders(): Headers = getRequestHeaders().newBuilder()
 		.set("Accept", "application/json")
 		.set("Content-Type", "application/json")
-		.set("x-mhub-access", mhubAccess)
+		.set("x-mhub-access", apiKey)
 		.build()
 
-	private suspend fun ensureMhubAccessCookie(refreshUrl: String?): String {
-		val existing = getMhubAccessCookie()
-		if (!existing.isNullOrBlank()) {
-			return existing
-		}
-		refreshMhubAccessCookie(refreshUrl)
-		return getMhubAccessCookie()
-			?.takeIf { it.isNotBlank() }
-			?: throw ParseException("MangaHub access cookie is missing", "https://$domain/")
+	private fun generateRandomKey(): String =
+		Random.nextBytes(16).joinToString("") { "%02x".format(Locale.ROOT, it) }
+
+	private fun parseInstant(raw: String?): Long {
+		if (raw.isNullOrBlank()) return 0L
+		return runCatching { Instant.parse(raw).toEpochMilli() }.getOrDefault(0L)
 	}
 
-	private suspend fun refreshMhubAccessCookie(refreshUrl: String?) {
-		val target = refreshUrl?.takeIf { it.isNotBlank() } ?: "https://$domain/"
-		runCatching {
-			webClient.httpGet(target.toHttpUrl(), getRequestHeaders()).close()
-		}.onFailure {
-			webClient.httpGet("https://$domain/").close()
-		}
-	}
-
-	private fun getMhubAccessCookie(): String? {
-		return context.cookieJar.getCookies(domain)
-			.firstOrNull { it.name == "mhub_access" && it.value.isNotBlank() }
-			?.value
-	}
-
-	private fun String.gqlEscape(): String {
-		return replace("\\", "\\\\")
+	private fun String.gqlEscape(): String =
+		replace("\\", "\\\\")
 			.replace("\"", "\\\"")
 			.replace("\n", " ")
 			.replace("\r", " ")
-	}
 
-	private fun Float.toNumberText(): String {
-		return if (this % 1f == 0f) this.toInt().toString() else this.toString()
-	}
+	private fun Float.toNumberText(): String =
+		if (this % 1f == 0f) this.toInt().toString() else this.toString()
 
 	private fun searchQuery(
 		mangaSource: String,
 		query: String,
 		genre: String,
 		order: String,
+		hideNsfw: Boolean,
 		page: Int,
 	): String = """
 		{
-			search(x: $mangaSource, q: "${query.gqlEscape()}", genre: "${genre.gqlEscape()}", mod: $order, offset: ${(page - 1) * PAGE_SIZE}) {
+			search(x: $mangaSource, q: "${query.gqlEscape()}", genre: "${genre.gqlEscape()}", mod: $order, hideNSFW: $hideNsfw, hideYaoi: false, offset: ${(page - 1) * PAGE_SIZE}) {
 				rows {
 					title,
-					author,
 					slug,
-					image,
-					genres,
-					latestChapter
+					image
 				}
 			}
 		}
 	""".trimIndent()
 
-	private fun mangaDetailsQuery(mangaSource: String, slug: String): String = """
+	private fun mangaQuery(mangaSource: String, slug: String): String = """
 		{
 			manga(x: $mangaSource, slug: "${slug.gqlEscape()}") {
 				title,
@@ -379,15 +500,7 @@ internal abstract class MangaHubParser(
 				artist,
 				genres,
 				description,
-				alternativeTitle
-			}
-		}
-	""".trimIndent()
-
-	private fun mangaChapterListQuery(mangaSource: String, slug: String): String = """
-		{
-			manga(x: $mangaSource, slug: "${slug.gqlEscape()}") {
-				slug,
+				alternativeTitle,
 				chapters {
 					number,
 					title,
@@ -402,110 +515,35 @@ internal abstract class MangaHubParser(
 			chapter(x: $mangaSource, slug: "${slug.gqlEscape()}", number: $number) {
 				pages,
 				mangaID,
-				number,
-				manga {
-					slug
-				}
+				number
 			}
 		}
 	""".trimIndent()
 
-	private companion object {
-		private const val PAGE_SIZE = 30
-		private const val GRAPHQL_ENDPOINT = "https://api.mghcdn.com/graphql"
-		private const val IMG_CDN = "https://imgx.mghcdn.com"
-		private const val THUMB_CDN = "https://thumb.mghcdn.com"
-		private const val CHAPTER_URL_DELIMITER = "::"
-		private val DATE_FORMAT = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ENGLISH)
+	private class GraphQlResult(
+		val data: JSONObject?,
+		val errorMessage: String?,
+	)
 
-		private val TAGS = listOf(
-			"4-Koma" to "4-koma",
-			"Action" to "action",
-			"Adaptation" to "adaptation",
-			"Adventure" to "adventure",
-			"Adult" to "adult",
-			"Aliens" to "aliens",
-			"Animals" to "animals",
-			"Anthology" to "anthology",
-			"Award Winning" to "award-winning",
-			"Comedy" to "comedy",
-			"Cooking" to "cooking",
-			"Crime" to "crime",
-			"Crossdressing" to "crossdressing",
-			"Cultivation" to "cultivation",
-			"Demons" to "demons",
-			"Doujinshi" to "doujinshi",
-			"Drama" to "drama",
-			"Dungeons" to "dungeons",
-			"Ecchi" to "ecchi",
-			"Fantasy" to "fantasy",
-			"Food" to "food",
-			"Full Color" to "full-color",
-			"Game" to "game",
-			"Gender bender" to "gender-bender",
-			"Ghosts" to "ghosts",
-			"Gore" to "gore",
-			"Harem" to "harem",
-			"Harlequin" to "harlequin",
-			"Historical" to "historical",
-			"Horror" to "horror",
-			"Isekai" to "isekai",
-			"Josei" to "josei",
-			"Magic" to "magic",
-			"Manga" to "manga",
-			"Manhua" to "manhua",
-			"Manhwa" to "manhwa",
-			"Martial Arts" to "martial-arts",
-			"Mature" to "mature",
-			"Medical" to "medical",
-			"Mecha" to "mecha",
-			"Military" to "military",
-			"Monsters" to "monsters",
-			"Music" to "music",
-			"Mystery" to "mystery",
-			"Office Workers" to "office-workers",
-			"Oneshot" to "oneshot",
-			"Overpowered" to "overpowered",
-			"Philosophical" to "philosophical",
-			"Police" to "police",
-			"Post-Apocalyptic" to "post-apocalyptic",
-			"Psychological" to "psychological",
-			"R-18" to "r-18",
-			"Rebirth" to "rebirth",
-			"Reincarnation" to "reincarnation",
-			"Reverse Harem" to "reverse-harem",
-			"Revenge" to "revenge",
-			"Romance" to "romance",
-			"Samurai" to "samurai",
-			"School Life" to "school-life",
-			"Sci-Fi" to "sci-fi",
-			"Seinen" to "seinen",
-			"Shoujo" to "shoujo",
-			"Shoujo ai" to "shoujo-ai",
-			"Shounen" to "shounen",
-			"Shounen ai" to "shounen-ai",
-			"Slice of life" to "slice-of-life",
-			"Smut" to "smut",
-			"Sports" to "sports",
-			"Super Power" to "super-power",
-			"Superhero" to "superhero",
-			"Supernatural" to "supernatural",
-			"Survival" to "survival",
-			"System" to "system",
-			"Thriller" to "thriller",
-			"Time Travel" to "time-travel",
-			"Tragedy" to "tragedy",
-			"Vampires" to "vampires",
-			"Villainess" to "villainess",
-			"Violence" to "violence",
-			"Web Comic" to "web-comic",
-			"Webtoon" to "webtoon",
-			"Wuxia" to "wuxia",
-			"Xianxia" to "xianxia",
-			"Xuanhuan" to "xuanhuan",
-			"Yaoi" to "yaoi",
-			"Yuri" to "yuri",
-			"Zombies" to "zombies",
-		)
+	private companion object {
+		const val PAGE_SIZE = 30
+		const val IMG_CDN = "https://imgx.mghcdn.com"
+		const val THUMB_CDN = "https://thumb.mghcdn.com"
+		const val LEGACY_DELIMITER = "::"
+
+		val API_COOKIE_REGEX = Regex("mhub_access=([^;]+)")
+		val SPACE_REGEX = Regex("\\s+")
+		val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+		val API_ERROR_REGEX = Regex("""rate\s*limit|api\s*key\s*(?:invalid)?|encryption(?:\s*error)?""", RegexOption.IGNORE_CASE)
+
+		val GENRES_QUERY = """
+			{
+				genres {
+					title,
+					slug,
+					group
+				}
+			}
+		""".trimIndent()
 	}
 }
