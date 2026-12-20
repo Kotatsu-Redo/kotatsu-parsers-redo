@@ -198,7 +198,14 @@ internal class MangaParserTest {
 	@ParameterizedTest(name = "{index}|pages|{0}")
 	@MangaSources
 	fun pages(source: MangaParserSource) = runTest(timeout = timeout) {
-		val parser = context.newParserInstance(source)
+		// Bunkobon's live reader EPUB can be ~24 MB and its endpoint may throttle the stream. Use a
+		// tiny local EPUB fixture here; live catalog/details behavior is covered by the other tests.
+		val pageContext: MangaLoaderContext = if (source == MangaParserSource.BUNKOBON) {
+			BunkobonFixtureContext()
+		} else {
+			context
+		}
+		val parser = pageContext.newParserInstance(source)
 		val list = parser.getList(MangaSearchQuery.EMPTY)
 		val chapter = list.take(10).firstNotNullOfOrNull { manga ->
 			parser.getDetails(manga).chapters?.firstOrNull()
@@ -219,7 +226,7 @@ internal class MangaParserTest {
 			val pageUrl = parser.getPageUrl(page)
 			val prefix = "data:text/html;charset=utf-8;base64,"
 			assert(pageUrl.startsWith(prefix)) { "Page url of a text source is not a html data url" }
-			val html = String(context.decodeBase64(pageUrl.removePrefix(prefix)), Charsets.UTF_8)
+			val html = String(pageContext.decodeBase64(pageUrl.removePrefix(prefix)), Charsets.UTF_8)
 			assert(html.isNotBlank()) { "Chapter html is blank" }
 			assert(org.jsoup.Jsoup.parse(html).text().isNotBlank()) { "Chapter html has no text" }
 			return@runTest

@@ -13,6 +13,7 @@ import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import org.koitharu.kotatsu.parsers.model.RATING_UNKNOWN
 import org.koitharu.kotatsu.parsers.site.en.NovelArchiveParser
 import java.io.ByteArrayOutputStream
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -37,6 +38,22 @@ internal class EpubReaderAndBookParsersTest {
 	}
 
 	@Test
+	fun indexedEpubReaderMatchesStreamingParserAndRendersImages() {
+		val epubBytes = buildSampleEpub()
+		val streaming = EpubReader.parse(epubBytes, "https://example.org/book.epub")
+		val indexed = EpubReader.parseIndexed(epubBytes, "https://example.org/book.epub")
+
+		assertEquals(streaming.title, indexed.title)
+		assertEquals(streaming.authors, indexed.authors)
+		assertEquals(streaming.description, indexed.description)
+		assertEquals(streaming.chapters, indexed.chapters)
+		assertEquals(
+			streaming.renderFullBookHtml(MangaLoaderContextMock),
+			indexed.renderFullBookHtml(MangaLoaderContextMock),
+		)
+	}
+
+	@Test
 	fun epubReaderUnwrapsNestedZipContainingEpub() {
 		val innerEpub = buildSampleEpub()
 		val outerZip = ByteArrayOutputStream().use { baos ->
@@ -48,8 +65,10 @@ internal class EpubReaderAndBookParsersTest {
 			baos.toByteArray()
 		}
 		val epub = EpubReader.parse(outerZip, "https://example.org/book.zip")
+		val indexedEpub = EpubReader.parseIndexed(outerZip, "https://example.org/book.zip")
 		assertEquals("Sample Book", epub.title)
 		assertEquals(2, epub.chapters.size)
+		assertEquals(epub.chapters, indexedEpub.chapters)
 	}
 
 	@Test
@@ -366,7 +385,14 @@ internal class EpubReaderAndBookParsersTest {
 		return ByteArrayOutputStream().use { baos ->
 			ZipOutputStream(baos).use { zos ->
 				fun add(name: String, bytes: ByteArray) {
-					zos.putNextEntry(ZipEntry(name))
+					val entry = ZipEntry(name)
+					if (name == "mimetype") {
+						entry.method = ZipEntry.STORED
+						entry.size = bytes.size.toLong()
+						entry.compressedSize = bytes.size.toLong()
+						entry.crc = CRC32().apply { update(bytes) }.value
+					}
+					zos.putNextEntry(entry)
 					zos.write(bytes)
 					zos.closeEntry()
 				}
