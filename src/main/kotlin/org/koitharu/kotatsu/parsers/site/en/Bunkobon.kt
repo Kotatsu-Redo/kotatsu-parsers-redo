@@ -279,7 +279,14 @@ internal class BunkobonParser(context: MangaLoaderContext) :
 		} else {
 			fetchChapters(series.optJSONArray("books"), route.category)
 		}
-		return details.copy(chapters = chapters)
+		val apiTitle = details.title
+		val title = apiTitle.takeIf { it.startsWith(manga.title) } ?: manga.title
+		val altTitles = if (title == apiTitle) details.altTitles else details.altTitles + apiTitle
+		return details.copy(
+			title = title,
+			altTitles = altTitles,
+			chapters = chapters,
+		)
 	}
 
 	private suspend fun fetchChapters(books: JSONArray?, category: String): List<MangaChapter> = coroutineScope {
