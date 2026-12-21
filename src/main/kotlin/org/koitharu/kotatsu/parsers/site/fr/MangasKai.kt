@@ -5,6 +5,7 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers
 import org.json.JSONArray
 import org.json.JSONObject
+import org.koitharu.kotatsu.parsers.Broken
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
@@ -23,6 +24,7 @@ import java.util.EnumSet
  * - /wp/serie/{slug} : fiche + liste complète des chapitres
  * Les pages d'un chapitre sont lues dans le HTML (div.planches img).
  */
+@Broken("Duplicate of MANGASORIGINES")
 @MangaSourceParser("MANGASKAI", "MangasKai", "fr")
 internal class MangasKai(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.MANGASKAI, pageSize = 24) {
