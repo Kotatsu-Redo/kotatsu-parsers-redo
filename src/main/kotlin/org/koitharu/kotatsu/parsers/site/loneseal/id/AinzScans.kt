@@ -8,15 +8,23 @@ import org.koitharu.kotatsu.parsers.site.loneseal.LoneSealParser
 
 @MangaSourceParser("AINZSCANS", "AinzScans", "id")
 internal class AinzScans(context: MangaLoaderContext) :
-	LoneSealParser(context, MangaParserSource.AINZSCANS, "v3.ainzscans01.com") {
+	LoneSealParser(context, MangaParserSource.AINZSCANS, "v1.ainzscans.uk") {
 
 	override fun normalizeImageUrl(url: String): String {
 		val normalized = super.normalizeImageUrl(url)
 		val httpUrl = normalized.toHttpUrlOrNull() ?: return normalized
-		if (httpUrl.queryParameterNames.none { it in RESIZE_QUERY_PARAMS }) {
-			return normalized
+		// The API still returns absolute upload URLs on retired AinzScans hosts.
+		val current = if (httpUrl.encodedPath.startsWith("/api/uploads/") &&
+			(httpUrl.host == "ainzscans01.com" || httpUrl.host.endsWith(".ainzscans01.com"))
+		) {
+			httpUrl.newBuilder().scheme("https").host(domain).port(443).build()
+		} else {
+			httpUrl
 		}
-		return httpUrl.newBuilder().apply {
+		if (current.queryParameterNames.none { it in RESIZE_QUERY_PARAMS }) {
+			return current.toString()
+		}
+		return current.newBuilder().apply {
 			RESIZE_QUERY_PARAMS.forEach(::removeAllQueryParameters)
 		}.build().toString()
 	}
