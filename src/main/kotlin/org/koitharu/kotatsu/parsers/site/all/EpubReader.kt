@@ -123,6 +123,7 @@ internal object EpubReader {
 	private const val MAX_STREAM_IMAGE_ENTRY_BYTES = 48 * 1024
 	private const val MAX_STREAM_IMAGE_TOTAL_BYTES = 256 * 1024
 	private const val MAX_NESTED_EPUB_BYTES = 16 * 1024 * 1024
+	private const val MAX_NESTED_EPUB_DEPTH = 3
 	private val ZLIB_BROKEN_COVER_REGEX = Regex(
 		"""^https?://covers\.z-lib\.[a-z0-9.-]+/(covers\d+/.*)$""",
 		RegexOption.IGNORE_CASE,
@@ -141,6 +142,115 @@ internal object EpubReader {
 
 	fun parse(bytes: ByteArray, sourceUrl: String): ParsedEpub =
 		parseStream(ByteArrayInputStream(bytes), sourceUrl, earlyStop = false)
+
+	/**
+	 * Parses a fully buffered archive through its central directory. Only EPUB metadata, spine text,
+	 * navigation files, and a capped set of small images are inflated; earlier large media is skipped.
+	 */
+	fun parseIndexed(bytes: ByteArray, sourceUrl: String): ParsedEpub =
+		parseIndexedArchive(bytes, sourceUrl, depth = 0)
+
+	private fun parseIndexedArchive(bytes: ByteArray, sourceUrl: String, depth: Int): ParsedEpub {
+		if (depth > MAX_NESTED_EPUB_DEPTH) {
+			throw ParseException("EPUB contains too many nested archives", sourceUrl)
+		}
+		val archive = IndexedZipArchive(bytes)
+		val entries = LinkedHashMap<String, ByteArray>()
+		val entriesLower = LinkedHashMap<String, String>()
+
+		fun addEntry(entry: IndexedZipArchive.Entry, data: ByteArray) {
+			val name = normalizeZipPath(entry.name)
+			entries[name] = data
+			entriesLower[name.lowercase(Locale.ROOT)] = name
+		}
+
+		val containerEntry = archive.find("META-INF/container.xml")
+		val containerBytes = containerEntry?.let { archive.read(it, MAX_ENTRY_BYTES) }
+		if (containerEntry != null && containerBytes != null) {
+			addEntry(containerEntry, containerBytes)
+		}
+		val containerOpfPath = containerBytes?.let { data ->
+			val containerDoc = Jsoup.parse(String(data, Charsets.UTF_8), "", Parser.xmlParser())
+			containerDoc.selectFirst("rootfile[full-path]")?.attr("full-path")?.trim()?.nullIfEmpty()
+		}
+		val opfPath = containerOpfPath
+			?: archive.entries.firstOrNull { it.name.endsWith(".opf", ignoreCase = true) }?.name
+		val opfEntry = opfPath?.let(archive::find)
+		val opfBytes = opfEntry?.let { archive.read(it, MAX_ENTRY_BYTES) }
+
+		if (opfEntry == null || opfBytes == null) {
+			if (containerEntry == null && opfEntry == null) {
+				val nestedEpub = archive.entries.firstOrNull { it.name.endsWith(".epub", ignoreCase = true) }
+				val nestedBytes = nestedEpub?.let { archive.read(it, MAX_NESTED_EPUB_BYTES) }
+				if (nestedBytes != null) {
+					return parseIndexedArchive(nestedBytes, sourceUrl, depth + 1)
+				}
+			}
+			return parseEntries(entries, entriesLower, nestedEpubBytes = null, sourceUrl = sourceUrl)
+		}
+		addEntry(opfEntry, opfBytes)
+
+		val opfDir = parentDir(opfEntry.name)
+		val opfDoc = Jsoup.parse(String(opfBytes, Charsets.UTF_8), "", Parser.xmlParser())
+		val manifestHref = LinkedHashMap<String, String>()
+		val manifestMedia = HashMap<String, String>()
+		var navPath: String? = null
+		var ncxPath: String? = null
+		for (item in opfDoc.select("manifest > item")) {
+			val id = item.attr("id").trim().nullIfEmpty() ?: continue
+			val href = item.attr("href").trim().nullIfEmpty() ?: continue
+			val resolved = resolveZipPath(opfDir, href)
+			val mediaType = item.attr("media-type").trim().lowercase(Locale.ROOT)
+			val props = item.attr("properties").trim().lowercase(Locale.ROOT)
+			manifestHref[id] = resolved
+			manifestMedia[id] = mediaType
+			if (navPath == null && props.split(' ').contains("nav")) navPath = resolved
+			if (ncxPath == null && mediaType == "application/x-dtbncx+xml") ncxPath = resolved
+		}
+		val tocId = opfDoc.selectFirst("spine")?.attr("toc")?.trim()?.nullIfEmpty()
+		if (tocId != null) manifestHref[tocId]?.let { ncxPath = it }
+
+		val spinePaths = opfDoc.select("spine > itemref[idref]").mapNotNull { ref ->
+			val idref = ref.attr("idref").trim()
+			val media = manifestMedia[idref].orEmpty()
+			if (media.isNotEmpty() && !media.contains("html") && !media.contains("xml")) {
+				return@mapNotNull null
+			}
+			manifestHref[idref]
+		}
+		val textPaths = LinkedHashSet<String>()
+		navPath?.let(textPaths::add)
+		ncxPath?.let(textPaths::add)
+		textPaths.addAll(spinePaths)
+		if (spinePaths.isEmpty()) {
+			archive.entries.asSequence()
+				.filter { isChapterTextEntry(it.name) }
+				.forEach { textPaths.add(it.name) }
+		}
+		for (path in textPaths) {
+			val entry = archive.find(path) ?: continue
+			if (!isTextOrMetadataEntry(entry.name.lowercase(Locale.ROOT))) continue
+			val data = archive.read(entry, MAX_ENTRY_BYTES) ?: continue
+			addEntry(entry, data)
+		}
+
+		var imageBytesStored = 0
+		for (entry in archive.entries) {
+			val lower = normalizeZipPath(entry.name).lowercase(Locale.ROOT)
+			if (!isSmallImageEntry(lower) || imageBytesStored >= MAX_STREAM_IMAGE_TOTAL_BYTES) continue
+			val cap = (MAX_STREAM_IMAGE_TOTAL_BYTES - imageBytesStored)
+				.coerceAtMost(MAX_STREAM_IMAGE_ENTRY_BYTES)
+			val data = archive.read(entry, cap) ?: continue
+			addEntry(entry, data)
+			imageBytesStored += data.size
+		}
+		return parseEntries(entries, entriesLower, nestedEpubBytes = null, sourceUrl = sourceUrl)
+	}
+
+	private fun isChapterTextEntry(path: String): Boolean {
+		val lower = normalizeZipPath(path).lowercase(Locale.ROOT)
+		return lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")
+	}
 
 	/**
 	 * Streams an EPUB ZIP archive, discarding fonts/media/large images and (when [earlyStop] is true)
@@ -252,6 +362,15 @@ internal object EpubReader {
 			}
 		}
 
+		return parseEntries(entries, entriesLower, nestedEpubBytes, sourceUrl)
+	}
+
+	private fun parseEntries(
+		entries: LinkedHashMap<String, ByteArray>,
+		entriesLower: LinkedHashMap<String, String>,
+		nestedEpubBytes: ByteArray?,
+		sourceUrl: String,
+	): ParsedEpub {
 		// Handle archives that wrap an .epub inside a .zip (occasionally served by mirrors)
 		if (entries.keys.none { it.endsWith(".opf", ignoreCase = true) } &&
 			!entriesLower.containsKey("meta-inf/container.xml")
