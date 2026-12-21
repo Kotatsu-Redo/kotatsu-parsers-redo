@@ -4,11 +4,16 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.model.MangaParserSource
+import org.koitharu.kotatsu.parsers.model.SortOrder
 import org.koitharu.kotatsu.parsers.site.loneseal.LoneSealParser
 
 @MangaSourceParser("AINZSCANS", "AinzScans", "id")
 internal class AinzScans(context: MangaLoaderContext) :
 	LoneSealParser(context, MangaParserSource.AINZSCANS, "v1.ainzscans.uk") {
+
+	// Popular series still point to retired image servers for many early chapters.
+	override val defaultSortOrder: SortOrder
+		get() = SortOrder.NEWEST
 
 	override fun normalizeImageUrl(url: String): String {
 		val normalized = super.normalizeImageUrl(url)
