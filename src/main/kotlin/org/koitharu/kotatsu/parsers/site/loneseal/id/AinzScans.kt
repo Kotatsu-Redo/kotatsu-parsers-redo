@@ -4,19 +4,32 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.model.MangaParserSource
+import org.koitharu.kotatsu.parsers.model.SortOrder
 import org.koitharu.kotatsu.parsers.site.loneseal.LoneSealParser
 
 @MangaSourceParser("AINZSCANS", "AinzScans", "id")
 internal class AinzScans(context: MangaLoaderContext) :
-	LoneSealParser(context, MangaParserSource.AINZSCANS, "v3.ainzscans01.com") {
+	LoneSealParser(context, MangaParserSource.AINZSCANS, "v1.ainzscans.uk") {
+
+	// Popular series still point to retired image servers for many early chapters.
+	override val defaultSortOrder: SortOrder
+		get() = SortOrder.NEWEST
 
 	override fun normalizeImageUrl(url: String): String {
 		val normalized = super.normalizeImageUrl(url)
 		val httpUrl = normalized.toHttpUrlOrNull() ?: return normalized
-		if (httpUrl.queryParameterNames.none { it in RESIZE_QUERY_PARAMS }) {
-			return normalized
+		// The API still returns absolute upload URLs on retired AinzScans hosts.
+		val current = if (httpUrl.encodedPath.startsWith("/api/uploads/") &&
+			(httpUrl.host == "ainzscans01.com" || httpUrl.host.endsWith(".ainzscans01.com"))
+		) {
+			httpUrl.newBuilder().scheme("https").host(domain).port(443).build()
+		} else {
+			httpUrl
 		}
-		return httpUrl.newBuilder().apply {
+		if (current.queryParameterNames.none { it in RESIZE_QUERY_PARAMS }) {
+			return current.toString()
+		}
+		return current.newBuilder().apply {
 			RESIZE_QUERY_PARAMS.forEach(::removeAllQueryParameters)
 		}.build().toString()
 	}
