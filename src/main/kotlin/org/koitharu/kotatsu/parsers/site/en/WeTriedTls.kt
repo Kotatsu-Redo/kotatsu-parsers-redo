@@ -2,7 +2,6 @@ package org.koitharu.kotatsu.parsers.site.en
 
 import okhttp3.Headers
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -629,7 +628,7 @@ internal class WeTriedTlsParser(context: MangaLoaderContext) :
 			.build()
 			.encodedPath
 
-	private fun apiUrl(vararg segments: String): HttpUrl = API_BASE.toHttpUrl().newBuilder().apply {
+	private fun apiUrl(vararg segments: String): HttpUrl = urlBuilder("api").apply {
 		segments.forEach { addPathSegment(it) }
 	}.build()
 
@@ -680,7 +679,6 @@ internal class WeTriedTlsParser(context: MangaLoaderContext) :
 	}
 
 	private companion object {
-		const val API_BASE = "https://api.wetriedtls.com"
 		const val COVER_HOST = "media.reaperscans.net"
 		const val ORIGINALS_TAG_KEY = "__wetriedtls_originals__"
 		const val INVALID_TAG_ID = -1
