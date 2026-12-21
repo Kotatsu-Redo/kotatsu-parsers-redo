@@ -253,7 +253,7 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 			// A few entries have no chapter at all; they cannot be opened usefully.
 			if (row.optInt(F_CHAPTER_COUNT, 0) <= 0 || row.optJSONArray(F_LATEST_CHAPTER) == null) continue
 			val title = row.optString(F_TITLE).trim().ifEmpty { slug }
-			val author = row.optString(F_AUTHOR).trim()
+			val author = row.optStringOrNull(F_AUTHOR)?.trim().orEmpty()
 			val tags = LinkedHashSet<MangaTag>()
 			row.optJSONArray(F_GENRES)?.let { genreIndices ->
 				for (j in 0 until genreIndices.length()) {
@@ -262,8 +262,8 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 			}
 			val rating = row.optDouble(F_RATING, 0.0)
 			val url = "/manga/$slug/"
-			val cover = resolveImageUrl(row.optString(F_COVER), imageBase)
-			val largeCover = resolveImageUrl(row.optString(F_LARGE_COVER), imageBase)
+			val cover = resolveImageUrl(row.optStringOrNull(F_COVER), imageBase)
+			val largeCover = resolveImageUrl(row.optStringOrNull(F_LARGE_COVER), imageBase)
 			val manga = Manga(
 				id = legacyMangaId(slug),
 				title = title,
@@ -550,6 +550,10 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 		val clean = url.substringBefore('?').substringBefore('#').trim('/')
 		return clean.substringAfterLast('/').takeIf { it.isNotEmpty() }
 	}
+
+	private fun JSONArray.optStringOrNull(index: Int): String? = opt(index)?.takeUnless {
+		it === JSONObject.NULL
+	}?.toString()?.takeIf { it.isNotEmpty() }
 
 	private fun legacyMangaId(slug: String): Long = generateUid("/oeuvre/$slug/")
 
