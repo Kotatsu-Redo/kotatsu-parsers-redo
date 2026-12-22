@@ -2,24 +2,39 @@ package org.koitharu.kotatsu.parsers.site.en
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import okhttp3.Headers
+import org.json.JSONArray
 import org.jsoup.Jsoup
-import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
 import org.koitharu.kotatsu.parsers.core.PagedMangaParser
-import org.koitharu.kotatsu.parsers.exception.ParseException
 import org.koitharu.kotatsu.parsers.model.*
 import org.koitharu.kotatsu.parsers.util.*
-import java.text.SimpleDateFormat
+import org.koitharu.kotatsu.parsers.util.json.getIntOrDefault
+import org.koitharu.kotatsu.parsers.util.json.toStringSet
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeFormatterBuilder
 import java.util.*
 
 @MangaSourceParser("MANGAGEKO", "MangaGeko", "en")
 internal class MangaGeko(context: MangaLoaderContext) :
-	PagedMangaParser(context, MangaParserSource.MANGAGEKO, 30) {
+	PagedMangaParser(context, MangaParserSource.MANGAGEKO, 24) {
 
-	override val availableSortOrders: Set<SortOrder> =
-		EnumSet.of(SortOrder.POPULARITY, SortOrder.UPDATED, SortOrder.NEWEST)
+	override val availableSortOrders: Set<SortOrder> = EnumSet.of(
+		SortOrder.POPULARITY,
+		SortOrder.UPDATED,
+		SortOrder.NEWEST,
+		SortOrder.POPULARITY_TODAY,
+		SortOrder.POPULARITY_WEEK,
+		SortOrder.POPULARITY_MONTH,
+		SortOrder.RATING,
+		SortOrder.ALPHABETICAL,
+		SortOrder.ALPHABETICAL_DESC,
+	)
 
 	override val configKeyDomain = ConfigKey.Domain("www.mgeko.cc", "www.mgeko.com", "www.mangageko.com")
 
@@ -27,13 +42,28 @@ internal class MangaGeko(context: MangaLoaderContext) :
 		get() = MangaListFilterCapabilities(
 			isSearchSupported = true,
 			isSearchWithFiltersSupported = true,
-			isMultipleTagsSupported = false, // Only one genre at a time
-			isTagsExclusionSupported = true, // Single genre exclusion supported
+			isMultipleTagsSupported = true,
+			isTagsExclusionSupported = true,
 		)
 
 	override suspend fun getFilterOptions() = MangaListFilterOptions(
 		availableTags = fetchAvailableTags(),
+		availableStates = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED, MangaState.PAUSED),
+		availableContentTypes = EnumSet.of(ContentType.MANGA, ContentType.MANHWA, ContentType.MANHUA),
+		availableContentRating = EnumSet.of(ContentRating.SAFE),
 	)
+
+	private suspend fun fetchAvailableTags(): Set<MangaTag> {
+		val doc = webClient.httpGet("https://$domain/browse-comics/").parseHtml()
+		val raw = doc.requireElementById("inkGenres").data()
+		return JSONArray(raw).toStringSet().mapToSet { genre ->
+			MangaTag(
+				key = genre,
+				title = genre.toTitleCase(sourceLocale),
+				source = source,
+			)
+		}
+	}
 
 	override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
 		super.onCreateConfig(keys)
@@ -41,87 +71,113 @@ internal class MangaGeko(context: MangaLoaderContext) :
 	}
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-		// Use autocomplete API for search queries
-		if (!filter.query.isNullOrEmpty()) {
-			return getSearchResults(filter.query!!)
+		val query = filter.query?.trim().orEmpty()
+		val hasOnlyQuery = query.isNotEmpty() &&
+			filter.tags.isEmpty() &&
+			filter.tagsExclude.isEmpty() &&
+			filter.states.isEmpty() &&
+			filter.types.isEmpty() &&
+			filter.contentRating.isEmpty()
+
+		if (hasOnlyQuery) {
+			return getSearchResults(page, query)
 		}
 
-		// Use regular browse for non-search requests
-		val url = buildString {
-			append("https://")
-			append(domain)
-			append("/browse-comics/")
+		val url = urlBuilder().apply {
+			addPathSegment("browse-comics")
+			addPathSegment("data")
+			addPathSegment("")
+			addQueryParameter("page", page.toString())
+			addQueryParameter(
+				"sort",
+				when (order) {
+					SortOrder.NEWEST -> "recently_added"
+					SortOrder.UPDATED -> "latest"
+					SortOrder.POPULARITY_TODAY -> "popular_daily"
+					SortOrder.POPULARITY_WEEK -> "popular_weekly"
+					SortOrder.POPULARITY_MONTH -> "popular_monthly"
+					SortOrder.POPULARITY -> "popular_all_time"
+					SortOrder.RATING -> "rating"
+					SortOrder.ALPHABETICAL -> "az"
+					SortOrder.ALPHABETICAL_DESC -> "za"
+					else -> "popular_all_time"
+				},
+			)
+			addQueryParameter("safe_mode", if (ContentRating.SAFE in filter.contentRating) "1" else "0")
 
-			val params = mutableListOf<String>()
-
-			// Add page parameter
-			if (page > 1) {
-				params.add("page=$page")
-			} else {
-				params.add("page=1")
-			}
-
-			// Add single genre filter (only one genre allowed)
 			if (filter.tags.isNotEmpty()) {
-				val singleTag = filter.tags.first() // Only use the first selected genre
-				params.add("include_genres=${singleTag.key}")
+				addQueryParameter("include_genres", filter.tags.joinToString(",") { it.key })
 			}
-
-			// Add single excluded genre (only one genre allowed)
 			if (filter.tagsExclude.isNotEmpty()) {
-				val singleExcludeTag = filter.tagsExclude.first() // Only use the first excluded genre
-				params.add("exclude_genres=${singleExcludeTag.key}")
+				addQueryParameter("exclude_genres", filter.tagsExclude.joinToString(",") { it.key })
 			}
-
-			// Add sort filter
-			params.add("filter=" + when (order) {
-				SortOrder.POPULARITY -> "views"
-				SortOrder.UPDATED -> "Updated"
-				SortOrder.NEWEST -> "New"
-				else -> "Updated"
-			})
-
-			// Append parameters
-			if (params.isNotEmpty()) {
-				append("?")
-				append(params.joinToString("&"))
+			filter.states.oneOrThrowIfMany()?.let { state ->
+				val statusParam = when (state) {
+					MangaState.ONGOING -> "Ongoing"
+					MangaState.FINISHED -> "Completed"
+					MangaState.PAUSED -> "Hiatus"
+					else -> null
+				}
+				if (statusParam != null) {
+					addQueryParameter("status", statusParam)
+				}
 			}
+			filter.types.oneOrThrowIfMany()?.let { type ->
+				val typeParam = when (type) {
+					ContentType.MANGA -> "Manga"
+					ContentType.MANHWA -> "Manhwa"
+					ContentType.MANHUA -> "Manhua"
+					else -> null
+				}
+				if (typeParam != null) {
+					addQueryParameter("type", typeParam)
+				}
+			}
+			if (query.isNotEmpty()) {
+				addQueryParameter("q", query)
+			}
+		}.build()
+
+		val json = webClient.httpGet(url, XHR_HEADERS).parseJson()
+		val numPages = json.getIntOrDefault("num_pages", 0)
+		if (numPages in 1 until page) {
+			return emptyList()
 		}
-
-		val doc = captureDocument(url)
-
-		return doc.select("article.comic-card").map { article ->
-			val href = article.selectFirstOrThrow("h3.comic-card__title a").attrAsRelativeUrl("href")
-			val title = article.selectFirstOrThrow("h3.comic-card__title a").text()
-			val coverUrl = article.selectFirst("div.comic-card__cover img")?.src() ?: ""
-
-			Manga(
-				id = generateUid(href),
-				title = title,
-				altTitles = emptySet(),
-				url = href,
-				publicUrl = href.toAbsoluteUrl(domain),
-				rating = RATING_UNKNOWN,
-				contentRating = null,
-				coverUrl = coverUrl,
-				tags = emptySet(),
-				state = null,
-				authors = emptySet(),
-				source = source,
-			)
-		}
+		val doc = Jsoup.parseBodyFragment(json.optString("results_html"), "https://$domain/")
+		return doc.select(".comic-card").map { parseComicCard(it) }
 	}
 
-	private suspend fun getSearchResults(query: String): List<Manga> {
-		val url = "https://$domain/autocomplete?term=${query.urlEncoded()}"
+	private fun parseComicCard(article: Element): Manga {
+		val titleLink = article.selectFirstOrThrow(".comic-card__title a")
+		val href = article.selectFirstOrThrow("a").attrAsRelativeUrl("href")
+		return Manga(
+			id = generateUid(href),
+			title = titleLink.text(),
+			altTitles = emptySet(),
+			url = href,
+			publicUrl = href.toAbsoluteUrl(domain),
+			rating = RATING_UNKNOWN,
+			contentRating = null,
+			coverUrl = article.selectFirst(".comic-card__cover img")?.src(),
+			tags = emptySet(),
+			state = null,
+			authors = emptySet(),
+			source = source,
+		)
+	}
+
+	private suspend fun getSearchResults(page: Int, query: String): List<Manga> {
+		val url = urlBuilder().apply {
+			addPathSegment("search")
+			addPathSegment("")
+			addQueryParameter("search", query)
+			addQueryParameter("results", page.toString())
+		}.build()
+
 		val doc = webClient.httpGet(url).parseHtml()
-
-		return doc.select("li.novel-item").mapNotNull { item ->
-			val a = item.selectFirst("a") ?: return@mapNotNull null
-			val href = a.attrAsRelativeUrl("href")
-			val title = item.selectFirst("h4.novel-title")?.text()?.replace(Regex("<mark>|</mark>"), "") ?: return@mapNotNull null
-			val coverUrl = item.selectFirst("img")?.src() ?: ""
-
+		return doc.select(".novel-item").mapNotNull { item ->
+			val href = item.selectFirst("a")?.attrAsRelativeUrlOrNull("href") ?: return@mapNotNull null
+			val title = item.selectFirst(".novel-title")?.textOrNull() ?: return@mapNotNull null
 			Manga(
 				id = generateUid(href),
 				title = title,
@@ -130,23 +186,10 @@ internal class MangaGeko(context: MangaLoaderContext) :
 				publicUrl = href.toAbsoluteUrl(domain),
 				rating = RATING_UNKNOWN,
 				contentRating = null,
-				coverUrl = coverUrl,
+				coverUrl = item.selectFirst(".novel-cover img")?.src(),
 				tags = emptySet(),
 				state = null,
 				authors = emptySet(),
-				source = source,
-			)
-		}
-	}
-
-	private suspend fun fetchAvailableTags(): Set<MangaTag> {
-		val doc = webClient.httpGet("https://$domain/browse-comics/").parseHtml()
-		return doc.select("button.chip[data-group='include_genres']").mapToSet { button ->
-			val value = button.attr("data-value")
-			val title = button.text()
-			MangaTag(
-				key = value,
-				title = title,
 				source = source,
 			)
 		}
@@ -154,127 +197,119 @@ internal class MangaGeko(context: MangaLoaderContext) :
 
 	override suspend fun getDetails(manga: Manga): Manga = coroutineScope {
 		val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
+		doc.selectFirstOrThrow(".novel-header")
 		val chaptersDeferred = async { loadChapters(manga.url) }
-		val author = doc.selectFirstOrThrow(".author").textOrNull()
+
+		val author = doc.selectFirst(".author a")
+			?.attrOrNull("title")
+			?.trim()
+			?.takeIf { !it.equals("updating", ignoreCase = true) }
+
+		val description = doc.selectFirst(".description")
+			?.textOrNull()
+			?.substringAfter("Summary is")
+			?.trim()
+			?.ifEmpty { null }
+
+		val altTitles = parseAltNames(doc.selectFirst(".alternative-title")?.ownText())
+
+		val state = when {
+			doc.selectFirst("div.header-stats strong.completed") != null -> MangaState.FINISHED
+			doc.selectFirst("div.header-stats strong.ongoing") != null -> MangaState.ONGOING
+			else -> null
+		}
+
+		val tags = doc.select(".categories a[href*=genre]").mapNotNullToSet { a ->
+			val text = a.ownTextOrNull() ?: return@mapNotNullToSet null
+			MangaTag(
+				key = text,
+				title = text.toTitleCase(sourceLocale),
+				source = source,
+			)
+		}
+
 		manga.copy(
-			altTitles = setOfNotNull(doc.selectFirstOrThrow(".alternative-title").textOrNull()),
-			state = when (doc.selectFirstOrThrow(".header-stats span:contains(Status) strong").text()) {
-				"Ongoing" -> MangaState.ONGOING
-				"Completed" -> MangaState.FINISHED
-				else -> null
-			},
-			tags = doc.select(".categories ul li a").mapToSet { a ->
-				MangaTag(
-					key = a.attr("href").substringAfterLast('='),
-					title = a.text(),
-					source = source,
-				)
-			},
+			title = doc.selectFirst("h1.novel-title")?.textOrNull() ?: manga.title,
+			altTitles = altTitles,
+			state = state,
+			tags = tags,
 			authors = setOfNotNull(author),
-			description = doc.selectFirstOrThrow(".description").html(),
+			coverUrl = doc.selectFirst(".cover img")?.src() ?: manga.coverUrl,
+			description = description,
 			chapters = chaptersDeferred.await(),
 		)
 	}
 
+	private fun parseAltNames(raw: String?): Set<String> {
+		if (raw.isNullOrBlank()) return emptySet()
+		val separator = if (ALT_NAME_BULLET_SEMICOLON_REGEX.containsMatchIn(raw)) {
+			ALT_NAME_BULLET_SEMICOLON_REGEX
+		} else {
+			ALT_NAME_COMMA_REGEX
+		}
+		return raw.split(separator)
+			.map { it.trim() }
+			.filter { it.isNotEmpty() && !it.equals("updating", ignoreCase = true) }
+			.toSet()
+	}
+
 	private suspend fun loadChapters(mangaUrl: String): List<MangaChapter> {
-		val urlChapter = mangaUrl + "all-chapters/"
+		val urlChapter = mangaUrl.removeSuffix("/") + "/all-chapters/"
 		val doc = webClient.httpGet(urlChapter.toAbsoluteUrl(domain)).parseHtml()
-		val dateFormat = SimpleDateFormat("MMM dd, yyyy", sourceLocale)
-		return doc.requireElementById("chapters").select("ul.chapter-list li")
+		return doc.select("ul.chapter-list > li")
 			.mapChapters(reversed = true) { i, li ->
-				val a = li.selectFirstOrThrow("a")
-				val url = a.attrAsRelativeUrl("href")
-				val name = li.selectFirstOrThrow(".chapter-title").text()
-				val dateText = li.select(".chapter-update").attr("datetime").substringBeforeLast(',')
-					.replace(".", "").replace("Sept", "Sep")
+				val url = li.selectFirstOrThrow("a").attrAsRelativeUrl("href")
+				val chapterName = li.selectFirstOrThrow(".chapter-title, .chapter-number")
+					.ownText()
+					.removeSuffix("-eng-li")
+					.trim()
 				MangaChapter(
 					id = generateUid(url),
-					title = name,
+					title = "Chapter $chapterName",
 					number = i + 1f,
 					volume = 0,
 					url = url,
 					scanlator = null,
-					uploadDate = dateFormat.parseSafe(dateText),
+					uploadDate = parseChapterDate(li.selectFirst(".chapter-update")?.attrOrNull("datetime")),
 					branch = null,
 					source = source,
 				)
 			}
 	}
 
-    override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val fullUrl = chapter.url.toAbsoluteUrl(domain)
-        val doc = webClient.httpGet(fullUrl).parseHtml()
-        return doc.select("center img")
-            .mapNotNull { it.attr("src").takeIf { src -> src.isNotBlank() } }
-            // remove all invaild images + credits
-            .filterNot { it.startsWith("data:image") || it.contains("credits-mgeko.png") }
-            .distinct().map { url ->
-                val finalUrl = url.toRelativeUrl(domain)
-                MangaPage(
-                    id = generateUid(finalUrl),
-                    url = finalUrl,
-                    preview = null,
-                    source = source,
-                )
-            }
-    }
+	private fun parseChapterDate(raw: String?): Long {
+		if (raw.isNullOrBlank()) return 0L
+		val normalized = raw.replace(".", "").replace("Sept", "Sep").trim()
+		return runCatching {
+			LocalDateTime.parse(normalized, DATE_FORMATTER).toInstant(ZoneOffset.UTC).toEpochMilli()
+		}.getOrDefault(0L)
+	}
 
-	private suspend fun captureDocument(url: String): Document {
-		val script = """
-			(() => {
-				// Check for different types of content
-				const resultsContainer = document.querySelector('#results-container');
-				const comicsContainer = document.querySelector('#comics-container');
-				const comicCards = document.querySelectorAll('#results-container article.comic-card');
+	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
+		val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
+		return doc.select("#chapter-reader img")
+			.mapNotNull { it.src()?.takeIf(String::isNotBlank) }
+			.filterNot { it.startsWith("data:image") || it.contains("credits-mgeko.png") }
+			.distinct()
+			.map { url ->
+				val finalUrl = url.toRelativeUrl(domain)
+				MangaPage(
+					id = generateUid(finalUrl),
+					url = finalUrl,
+					preview = null,
+					source = source,
+				)
+			}
+	}
 
-				// For browse-comics pages, wait for comic cards to be populated in results container
-				if (resultsContainer && comicsContainer) {
-					if (comicCards.length > 0) {
-						window.stop();
-						const elementsToRemove = document.querySelectorAll('script, iframe, object, embed, style');
-						elementsToRemove.forEach(el => el.remove());
-						return document.documentElement.outerHTML;
-					}
-					return null; // Keep waiting for content to load
-				}
+	private companion object {
+		val XHR_HEADERS = Headers.headersOf("X-Requested-With", "XMLHttpRequest")
+		val ALT_NAME_BULLET_SEMICOLON_REGEX = Regex("[•;]")
+		val ALT_NAME_COMMA_REGEX = Regex(",")
 
-				// For other content types (details, chapters, tags)
-				const hasMangaDetails = document.querySelector('.author') !== null ||
-										document.querySelector('.description') !== null ||
-										document.querySelector('.categories') !== null;
-
-				const hasChapterList = document.querySelector('#chapters') !== null ||
-									   document.querySelector('ul.chapter-list') !== null;
-
-				const hasChapterPages = document.querySelector('center img') !== null;
-
-				const hasTags = document.querySelector('button.chip[data-group="include_genres"]') !== null;
-
-				// If any other expected content is found, stop loading and return HTML
-				if (hasMangaDetails || hasChapterList || hasChapterPages || hasTags) {
-					window.stop();
-					const elementsToRemove = document.querySelectorAll('script, iframe, object, embed, style');
-					elementsToRemove.forEach(el => el.remove());
-					return document.documentElement.outerHTML;
-				}
-				return null;
-			})();
-		""".trimIndent()
-
-		val rawHtml = context.evaluateJs(url, script, 30000L) ?: throw ParseException("Failed to load page", url)
-
-		val html = if (rawHtml.startsWith("\"") && rawHtml.endsWith("\"")) {
-			rawHtml.substring(1, rawHtml.length - 1)
-				.replace("\\\"", "\"")
-				.replace("\\n", "\n")
-				.replace("\\r", "\r")
-				.replace("\\t", "\t")
-				.replace(Regex("""\\u([0-9A-Fa-f]{4})""")) { match ->
-					val hexValue = match.groupValues[1]
-					hexValue.toInt(16).toChar().toString()
-				}
-		} else rawHtml
-
-		return Jsoup.parse(html, url)
+		val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatterBuilder()
+			.parseCaseInsensitive()
+			.appendPattern("[MMMM][MMM] d, yyyy, h[:mm] a")
+			.toFormatter(Locale.ENGLISH)
 	}
 }
