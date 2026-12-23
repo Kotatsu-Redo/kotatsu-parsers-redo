@@ -1,9 +1,12 @@
 package org.koitharu.kotatsu.parsers.site.all
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Response
 import org.jsoup.HttpStatusException
@@ -40,6 +43,7 @@ import org.koitharu.kotatsu.parsers.util.textOrNull
 import org.koitharu.kotatsu.parsers.util.textPages
 import org.koitharu.kotatsu.parsers.util.toAbsoluteUrl
 import org.koitharu.kotatsu.parsers.util.urlDecode
+import java.net.InetAddress
 import java.util.EnumSet
 import java.util.Locale
 
@@ -47,6 +51,8 @@ import java.util.Locale
 @MangaSourceParser("ANNAS_ARCHIVE", "Anna's Archive", "", ContentType.BOOK)
 internal class AnnasArchiveParser(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.ANNAS_ARCHIVE, pageSize = 25) {
+
+	private val knownHosts = setOf("annas-archive.gl", "annas-archive.gd", "annas-archive.pk", "annas-archive.org")
 
 	override val configKeyDomain = ConfigKey.Domain(
 		"annas-archive.gl",
@@ -267,7 +273,7 @@ internal class AnnasArchiveParser(context: MangaLoaderContext) :
 	}
 
 	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
-		if (link.host != domain) return null
+		if (!link.host.equals(domain, ignoreCase = true) && link.host.lowercase() !in knownHosts) return null
 		val md5 = extractMd5(link.encodedPath) ?: return null
 		val detailUrl = "https://$domain/md5/$md5"
 		val html = fetchHtmlWithChallengeCheck(detailUrl)
@@ -345,9 +351,9 @@ internal class AnnasArchiveParser(context: MangaLoaderContext) :
 			for (a in detailDoc.select("a.js-download-link[href], a[href]")) {
 				val href = a.attr("abs:href").trim()
 				when {
-					href.contains("ads.php?md5=", ignoreCase = true) && href != primaryLibgen ->
+					href.contains("ads.php?md5=", ignoreCase = true) && href != primaryLibgen && isPublicHttpsUrl(href) ->
 						libgenCandidates.add(href)
-					href.contains("/ipfs/", ignoreCase = true) -> directCandidates.add(href)
+					href.contains("/ipfs/", ignoreCase = true) && isPublicHttpsUrl(href) -> directCandidates.add(href)
 				}
 			}
 		}
@@ -507,6 +513,26 @@ internal class AnnasArchiveParser(context: MangaLoaderContext) :
 			head.contains("ddos-guard", ignoreCase = true) ||
 			head.contains("Just a moment", ignoreCase = true) ||
 			head.contains("Attention Required! | Cloudflare", ignoreCase = true)
+	}
+
+	// Mirrors come from a page we do not control: only https hosts that resolve to public addresses are fetched
+	private suspend fun isPublicHttpsUrl(url: String): Boolean {
+		val parsed = url.toHttpUrlOrNull() ?: return false
+		val host = parsed.host
+		if (parsed.scheme != "https" || host == "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+			return false
+		}
+		return runCatchingCancellable {
+			withContext(Dispatchers.IO) { InetAddress.getAllByName(host) }.none { it.isNonPublic() }
+		}.getOrDefault(false)
+	}
+
+	private fun InetAddress.isNonPublic(): Boolean {
+		val b = address
+		val carrierGrade = b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64
+		val uniqueLocal = b.size == 16 && (b[0].toInt() and 0xFE) == 0xFC
+		return isAnyLocalAddress || isLoopbackAddress || isLinkLocalAddress || isSiteLocalAddress ||
+			isMulticastAddress || carrierGrade || uniqueLocal
 	}
 
 	private fun extractMd5(url: String): String? =

@@ -464,10 +464,10 @@ internal class WeLibParser(context: MangaLoaderContext) :
 
 	private fun extractImageUrl(img: Element?): String? {
 		if (img == null) return null
-		val raw = img.attr("src").trim().nullIfEmpty()
-			?: img.attr("data-src").trim().nullIfEmpty()
+		val raw = sequenceOf(img.attr("data-src"), img.attr("src"))
+			.map { it.trim() }
+			.firstOrNull { it.isNotEmpty() && !it.startsWith("data:") }
 			?: return null
-		if (raw.startsWith("data:")) return null
 		val absolute = raw.toAbsoluteUrl(domain)
 		return if (absolute.contains("img.y-cdn-y.com", ignoreCase = true)) {
 			absolute
