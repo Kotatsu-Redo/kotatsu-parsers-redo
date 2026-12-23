@@ -289,7 +289,9 @@ internal class LibraryGenesisParser(context: MangaLoaderContext) :
 
 	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
 		if (candidateDomains().none { it.equals(link.host, ignoreCase = true) }) return null
-		val md5 = link.queryParameter("md5")?.lowercase(Locale.ROOT)?.takeIf { it.length == 32 } ?: return null
+		val md5 = link.queryParameter("md5")?.lowercase(Locale.ROOT)
+			?.takeIf { it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+			?: return null
 		val relUrl = "/ads.php?md5=$md5"
 		val (activeDomain, adsDoc) = fetchAdsDocument(md5)
 		val bibtex = adsDoc.selectFirst("textarea#bibtext")?.text().orEmpty()

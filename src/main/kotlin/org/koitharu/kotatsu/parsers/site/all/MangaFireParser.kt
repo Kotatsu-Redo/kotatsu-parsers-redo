@@ -501,9 +501,7 @@ internal abstract class MangaFireParser(
             }
         }
 
-        val sortParam = if (!filter.query.isNullOrBlank()) {
-            "relevance" to "desc"
-        } else when (order) {
+        val sortParam = when (order) {
             SortOrder.UPDATED -> "chapter_updated_at" to "desc"
             SortOrder.POPULARITY -> "views_total" to "desc"
             SortOrder.RATING -> "score" to "desc"
@@ -533,9 +531,9 @@ internal abstract class MangaFireParser(
                     val title = obj.getString("title")
                     val slug = obj.optString("slug").nullIfEmpty()
                     val poster = obj.optJSONObject("poster")
-                    val cover = poster?.optString("large")
-                        ?: poster?.optString("medium")
-                        ?: poster?.optString("small")
+                    val cover = poster?.optString("large")?.nullIfEmpty()
+                        ?: poster?.optString("medium")?.nullIfEmpty()
+                        ?: poster?.optString("small")?.nullIfEmpty()
                         ?: ""
 
                     val urlPath = obj.optString("url").nullIfEmpty()
@@ -595,9 +593,9 @@ internal abstract class MangaFireParser(
 
                 val title = data.getString("title")
                 val poster = data.optJSONObject("poster")
-                val cover = poster?.optString("large")
-                    ?: poster?.optString("medium")
-                    ?: poster?.optString("small")
+                val cover = poster?.optString("large")?.nullIfEmpty()
+                    ?: poster?.optString("medium")?.nullIfEmpty()
+                    ?: poster?.optString("small")?.nullIfEmpty()
                 val synopsisHtml = data.optString("synopsis_html").nullIfEmpty()
                 val status = data.optString("status").nullIfEmpty()
                 val type = data.optString("type").nullIfEmpty()
@@ -830,8 +828,10 @@ internal abstract class MangaFireParser(
 
         return try {
             val response = apiGetJsonWithRetry(pagesUrl)
-            val data = response.optJSONObject("data") ?: return emptyList()
-            val pagesArray = data.optJSONObject("pages")?.optJSONArray("items") ?: return emptyList()
+            val data = response.optJSONObject("data")
+                ?: throw ParseException("Missing 'data' object in API response", pagesUrl)
+            val pagesArray = data.optJSONObject("pages")?.optJSONArray("items")
+                ?: throw ParseException("Missing 'pages.items' array in API response", pagesUrl)
             val pages = ArrayList<MangaPage>(pagesArray.length())
             for (i in 0 until pagesArray.length()) {
                 val pageObj = pagesArray.getJSONObject(i)

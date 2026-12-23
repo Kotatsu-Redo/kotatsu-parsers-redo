@@ -350,7 +350,9 @@ internal abstract class MangaBallParser(
 		link: HttpUrl,
 		requireTranslatedLanguage: Boolean = false,
 	): Manga? {
-		if (link.host != domain && link.host != "www.$domain" && link.host != LEGACY_DOMAIN && link.host != "www.$LEGACY_DOMAIN") {
+		// A pasted link may be on either site, whichever one is selected
+		val linkHost = link.host.removePrefix("www.")
+		if (linkHost != domain && linkHost != LEGACY_DOMAIN && linkHost != CURRENT_DOMAIN) {
 			return null
 		}
 		val idOrSlug = when (link.pathSegments.firstOrNull()) {
@@ -565,6 +567,7 @@ internal abstract class MangaBallParser(
 	companion object {
 
 		private const val LEGACY_DOMAIN = "mangaball.com"
+		private const val CURRENT_DOMAIN = "mangaball.net"
 		private const val PAGE_HOST_SUFFIX = ".poke-black-and-white.net"
 		private const val COVER_BASE_URL = "https://bulbasaur$PAGE_HOST_SUFFIX/covers"
 		private val JSON_MEDIA_TYPE = "application/json".toMediaType()

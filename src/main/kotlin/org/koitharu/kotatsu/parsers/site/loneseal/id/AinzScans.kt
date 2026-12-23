@@ -17,6 +17,8 @@ internal class AinzScans(context: MangaLoaderContext) :
 	override val defaultSortOrder: SortOrder
 		get() = SortOrder.NEWEST
 
+	private val retiredProxyHosts = setOf("v3.ainzscans01.com")
+
 	// Cached pages can still contain the retired AinzScans mirror URL.
 	override suspend fun getPageUrl(page: MangaPage): String {
 		val url = super.getPageUrl(page)
@@ -24,7 +26,9 @@ internal class AinzScans(context: MangaLoaderContext) :
 	}
 
 	private fun kiryuuImageUrl(url: HttpUrl): String? {
-		val image = if (url.host == domain && url.encodedPath == "/api/agc-mirror/image-proxy") {
+		val image = if ((url.host == domain || url.host in retiredProxyHosts) &&
+			url.encodedPath == "/api/agc-mirror/image-proxy"
+		) {
 			url.queryParameter("url")?.toHttpUrlOrNull() ?: return null
 		} else {
 			url
