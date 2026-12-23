@@ -4,9 +4,11 @@ import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.koitharu.kotatsu.parsers.MangaLoaderContextMock
+import org.koitharu.kotatsu.parsers.exception.ParseException
 import org.koitharu.kotatsu.parsers.model.ContentType
 import org.koitharu.kotatsu.parsers.model.Manga
 import org.koitharu.kotatsu.parsers.model.MangaParserSource
@@ -50,6 +52,83 @@ internal class EpubReaderAndBookParsersTest {
 		val epub = EpubReader.parse(outerZip, "https://example.org/book.zip")
 		assertEquals("Sample Book", epub.title)
 		assertEquals(2, epub.chapters.size)
+	}
+
+	@Test
+	fun epubReaderFindsNestedEpubAfterOtherEntries() {
+		val innerEpub = buildSampleEpub()
+		val outerZip = ByteArrayOutputStream().use { baos ->
+			ZipOutputStream(baos).use { zos ->
+				// a small image comes first: it must not hide the wrapped book that follows
+				zos.putNextEntry(ZipEntry("cover.jpg"))
+				zos.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+				zos.closeEntry()
+				zos.putNextEntry(ZipEntry("book.epub"))
+				zos.write(innerEpub)
+				zos.closeEntry()
+			}
+			baos.toByteArray()
+		}
+		val epub = EpubReader.parse(outerZip, "https://example.org/book.zip")
+		assertEquals("Sample Book", epub.title)
+		assertEquals(2, epub.chapters.size)
+	}
+
+	@Test
+	fun epubReaderSkipsNonLinearSpineItems() {
+		val epub = EpubReader.parse(
+			buildSampleEpub(
+				extraManifest = """<item id="notes" href="Text/notes.xhtml" media-type="application/xhtml+xml"/>""",
+				extraSpine = """<itemref idref="notes" linear="no"/>""",
+				extraEntries = mapOf(
+					"OEBPS/Text/notes.xhtml" to "<html><body><p>Translator notes.</p></body></html>".toByteArray(),
+				),
+			),
+			"https://example.org/book.epub",
+		)
+		assertEquals(listOf("Prologue", "Chapter One"), epub.chapters.map { it.title })
+	}
+
+	@Test
+	fun epubReaderRejectsArchivesWithTooMuchText() {
+		val chunk = ByteArray(4 * 1024 * 1024) { 'a'.code.toByte() }
+		val bytes = ByteArrayOutputStream().use { baos ->
+			ZipOutputStream(baos).use { zos ->
+				// 17 x 4 MiB is over the 64 MiB budget for text entries
+				repeat(17) { index ->
+					zos.putNextEntry(ZipEntry("OEBPS/Text/big$index.xhtml"))
+					zos.write(chunk)
+					zos.closeEntry()
+				}
+			}
+			baos.toByteArray()
+		}
+		assertThrows(ParseException::class.java) {
+			EpubReader.parse(bytes, "https://example.org/huge.epub")
+		}
+	}
+
+	@Test
+	fun weLibSkipsLazyLoadPlaceholdersAndReadsDataSrcCover() {
+		val parser = WeLibParser(MangaLoaderContextMock)
+		val html = """
+			<div class="book-list">
+				<div class="book-card border-b">
+					<a href="/md5/7cdffc57a98d34c7f0b96af8ece5592a">
+						<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="
+							data-src="https://img.y-cdn-y.com/covers/proxy?url=lazy"
+							data-title="Children of Dune" data-author="Frank Herbert" />
+					</a>
+					<div>
+						<a href="/md5/7cdffc57a98d34c7f0b96af8ece5592a"><h2>Children of Dune</h2></a>
+						<div class="overflow-x-auto"><span class="font-semibold text-sm uppercase">epub</span></div>
+					</div>
+				</div>
+			</div>
+		""".trimIndent()
+		val cards = parser.parseBookCards(html, "https://welib.gl/popular?interval=24h&offset=0&limit=25", requireEpub = true)
+		assertEquals(1, cards.size)
+		assertEquals("https://img.y-cdn-y.com/covers/proxy?url=lazy", cards[0].coverUrl)
 	}
 
 	@Test
@@ -318,7 +397,11 @@ internal class EpubReaderAndBookParsersTest {
 		assertTrue(Jsoup.parse(decoded).text().length > 100, "Expected non-trivial chapter text")
 	}
 
-	private fun buildSampleEpub(): ByteArray {
+	private fun buildSampleEpub(
+		extraManifest: String = "",
+		extraSpine: String = "",
+		extraEntries: Map<String, ByteArray> = emptyMap(),
+	): ByteArray {
 		val containerXml = """
 			<?xml version="1.0" encoding="UTF-8"?>
 			<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -341,11 +424,13 @@ internal class EpubReaderAndBookParsersTest {
 					<item id="ch0" href="Text/ch0.xhtml" media-type="application/xhtml+xml"/>
 					<item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
 					<item id="img1" href="Images/pic.png" media-type="image/png"/>
+					$extraManifest
 				</manifest>
 				<spine toc="ncx">
 					<itemref idref="cover"/>
 					<itemref idref="ch0"/>
 					<itemref idref="ch1"/>
+					$extraSpine
 				</spine>
 			</package>
 		""".trimIndent()
@@ -378,6 +463,7 @@ internal class EpubReaderAndBookParsersTest {
 				add("OEBPS/Text/ch0.xhtml", ch0Xhtml.toByteArray(Charsets.UTF_8))
 				add("OEBPS/Text/ch1.xhtml", ch1Xhtml.toByteArray(Charsets.UTF_8))
 				add("OEBPS/Images/pic.png", tinyPng)
+				extraEntries.forEach { (name, bytes) -> add(name, bytes) }
 			}
 			baos.toByteArray()
 		}
