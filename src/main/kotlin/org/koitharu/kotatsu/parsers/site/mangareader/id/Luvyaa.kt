@@ -73,8 +73,12 @@ internal class Luvyaar(context: MangaLoaderContext) :
 					else -> "latest"
 				},
 			)
-			filter.tags.forEach { url.addQueryParameter("genres", it.key) }
-			if (filter.tags.size > 1) url.addQueryParameter("genreMode", "and")
+			if (filter.tags.size == 1) {
+				url.addQueryParameter("genre", filter.tags.first().slug())
+			} else if (filter.tags.size > 1) {
+				filter.tags.forEach { url.addQueryParameter("genres", it.slug()) }
+				url.addQueryParameter("genreMode", "and")
+			}
 			filter.states.firstOrNull()?.let {
 				val status = when (it) {
 					MangaState.ONGOING -> "ongoing"
@@ -110,6 +114,12 @@ internal class Luvyaar(context: MangaLoaderContext) :
 				source = source,
 			)
 		}
+	}
+
+	private fun MangaTag.slug(): String = if (key.all { it.isDigit() }) {
+		title.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-')
+	} else {
+		key
 	}
 
 	override suspend fun getDetails(manga: Manga): Manga {
