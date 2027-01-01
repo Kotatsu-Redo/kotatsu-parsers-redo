@@ -1,4 +1,4 @@
-package org.koitharu.kotatsu.parsers.site.mangareader.id
+package org.koitharu.kotatsu.parsers.site.id
 
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
