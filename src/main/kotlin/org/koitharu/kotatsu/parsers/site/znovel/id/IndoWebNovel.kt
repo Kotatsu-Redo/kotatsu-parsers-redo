@@ -23,14 +23,6 @@ internal class IndoWebNovel(context: MangaLoaderContext) :
 
 	override val chapterDatePattern: String = "MMMM d, yyyy"
 
-	override fun sortParam(order: SortOrder): String = when (order) {
-		SortOrder.ALPHABETICAL -> "title"
-		SortOrder.ALPHABETICAL_DESC -> "titlereverse"
-		SortOrder.POPULARITY -> "popular"
-		SortOrder.UPDATED -> "update"
-		else -> "update"
-	}
-
 	override fun parseDetailTags(doc: Document): Set<MangaTag> =
 		(doc.select(".series-genres a[href]") + doc.select(".series-infolist li a[href*=/tag/]"))
 			.mapTo(LinkedHashSet()) { it.toTag() }

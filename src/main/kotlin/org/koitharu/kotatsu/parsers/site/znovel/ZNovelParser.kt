@@ -139,11 +139,21 @@ internal abstract class ZNovelParser(
 			?: selectFirst(".flexbox2-title > span")?.text()?.trim()?.nullIfEmpty()
 
 	protected open fun Element.listCoverUrl(): String? =
-		selectFirst("img")?.attrAsAbsoluteUrlOrNull("src")
+		selectFirst("img")?.src()
 
 	protected open fun parseListRating(card: Element): Float =
-		card.selectFirst(".score")?.text()?.trim()?.toFloatOrNull()?.div(10f)
-			?.coerceIn(0f, 1f) ?: RATING_UNKNOWN
+		parseRating(card.selectFirst(".score")?.text())
+
+	protected fun parseRating(text: String?): Float {
+		val value = text?.let { RATING_NUMBER.find(it)?.value?.replace(',', '.')?.toFloatOrNull() }
+			?: return RATING_UNKNOWN
+		return when {
+			value <= 0f -> RATING_UNKNOWN
+			value <= 1f -> value
+			value <= 5f -> (value / 5f).coerceIn(0f, 1f)
+			else -> (value / 10f).coerceIn(0f, 1f)
+		}
+	}
 
 	protected open fun Element.listContentRating(): ContentRating? =
 		if (selectFirst(".adult") != null) ContentRating.ADULT else null
@@ -177,8 +187,8 @@ internal abstract class ZNovelParser(
 	protected open fun parseState(value: String?): MangaState? =
 		when (value?.trim()?.lowercase(Locale.ROOT)) {
 			"ongoing" -> MangaState.ONGOING
-			"completed", "complete" -> MangaState.FINISHED
-			"hiatus" -> MangaState.PAUSED
+			"completed", "complete", "tamat", "finished" -> MangaState.FINISHED
+			"hiatus", "paused" -> MangaState.PAUSED
 			else -> null
 		}
 
@@ -186,11 +196,8 @@ internal abstract class ZNovelParser(
 		a.attr("title").trim().nullIfEmpty()
 			?: a.selectFirst("span:not(.date)")?.text()?.trim()?.nullIfEmpty()
 
-	protected open fun chapterNumber(rawTitle: String?): Float =
-		rawTitle?.let { CHAPTER_NUMBER.find(it)?.groupValues?.get(1)?.toFloatOrNull() } ?: 0f
-
 	protected open fun chapterTitle(rawTitle: String?, seriesTitle: String): String? =
-		rawTitle?.removePrefix(seriesTitle)?.trim()
+		rawTitle?.removePrefix(seriesTitle)?.trim()?.trimStart('-', '–', ':')?.trim()
 			?.replace(Regex("\\s+Bahasa Indonesia$", RegexOption.IGNORE_CASE), "")
 			?.trim()?.nullIfEmpty()
 
@@ -198,11 +205,12 @@ internal abstract class ZNovelParser(
 		doc.select(".series-genres a[href]").mapTo(LinkedHashSet()) { it.toTag() }
 
 	protected open fun parseDetailCover(doc: Document, manga: Manga): String? =
-		doc.selectFirst(".series-thumb img")?.attrAsAbsoluteUrlOrNull("src") ?: manga.coverUrl
+		doc.selectFirst(".series-thumb img")?.src() ?: manga.coverUrl
 
 	protected open fun parseDetailRating(doc: Document, manga: Manga): Float =
-		doc.selectFirst("[itemprop=ratingValue]")?.text()?.trim()?.toFloatOrNull()?.div(10f)
-			?.coerceIn(0f, 1f) ?: manga.rating
+		doc.selectFirst("[itemprop=ratingValue]")?.let { el ->
+			parseRating(el.attr("content").ifBlank { el.text() })
+		}?.takeIf { it != RATING_UNKNOWN } ?: manga.rating
 
 	override suspend fun getDetails(manga: Manga): Manga {
 		val url = manga.url.toAbsoluteUrl(domain)
@@ -214,12 +222,12 @@ internal abstract class ZNovelParser(
 		}?.selectFirst("span")?.text()?.trim()?.takeIf { it.isNotEmpty() && it != "-" }
 		val state = parseState(doc.selectFirst(".series-infoz .status")?.text())
 		val dateFormat = SimpleDateFormat(chapterDatePattern, Locale.ROOT).apply { isLenient = false }
-		val chapters = doc.select("ul.series-chapterlists li a[href]").mapChapters(reversed = true) { _, a ->
+		val chapters = doc.select("ul.series-chapterlists li a[href]").mapChapters(reversed = true) { i, a ->
 			val path = a.attrAsRelativeUrlOrNull("href") ?: return@mapChapters null
 			val rawTitle = chapterRawTitle(a)
 			MangaChapter(
 				id = generateUid(path), title = chapterTitle(rawTitle, title),
-				number = chapterNumber(rawTitle), volume = 0,
+				number = i + 1f, volume = 0,
 				url = path, scanlator = null,
 				uploadDate = dateFormat.parseSafe(a.selectFirst(".date")?.text()?.trim()),
 				branch = null, source = source,
@@ -273,6 +281,6 @@ internal abstract class ZNovelParser(
 	}
 
 	private companion object {
-		val CHAPTER_NUMBER = Regex("(?i)\\b(?:chapter|chap|ch|episode)\\s*[-:#]?\\s*(\\d+(?:\\.\\d+)?)")
+		val RATING_NUMBER = Regex("""\d+(?:[.,]\d+)?""")
 	}
 }
