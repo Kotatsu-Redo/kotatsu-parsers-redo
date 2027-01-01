@@ -216,6 +216,7 @@ internal class MangaGeko(context: MangaLoaderContext) :
 		val state = when {
 			doc.selectFirst("div.header-stats strong.completed") != null -> MangaState.FINISHED
 			doc.selectFirst("div.header-stats strong.ongoing") != null -> MangaState.ONGOING
+			doc.selectFirst("div.header-stats strong.hiatus") != null -> MangaState.PAUSED
 			else -> null
 		}
 

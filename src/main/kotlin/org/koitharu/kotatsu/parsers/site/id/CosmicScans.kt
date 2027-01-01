@@ -424,6 +424,9 @@ internal class CosmicScans(context: MangaLoaderContext) :
 					version = sessionJson.getIntOrDefault("v", 1),
 				)
 				keys.open(sealed).also { imageSessions[slug] = it }
+			} catch (e: kotlinx.coroutines.CancellationException) {
+				// Not a failure of the session: the next attempt must try again, not rethrow this
+				throw e
 			} catch (e: Exception) {
 				failedImageSession = FailedImageSession(slug, now, e)
 				throw e

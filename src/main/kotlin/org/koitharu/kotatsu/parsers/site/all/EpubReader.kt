@@ -120,6 +120,7 @@ internal class ParsedEpub(
 internal object EpubReader {
 
 	private const val MAX_ENTRY_BYTES = 5 * 1024 * 1024
+	private const val MAX_TOTAL_TEXT_BYTES = 64 * 1024 * 1024
 	private const val MAX_STREAM_IMAGE_ENTRY_BYTES = 48 * 1024
 	private const val MAX_STREAM_IMAGE_TOTAL_BYTES = 256 * 1024
 	private const val MAX_NESTED_EPUB_BYTES = 16 * 1024 * 1024
@@ -153,6 +154,7 @@ internal object EpubReader {
 		var expectedTextEntries: MutableSet<String>? = null
 		var opfPathFromContainer: String? = null
 		var imageBytesStored = 0
+		var textBytesStored = 0L
 		var nestedEpubBytes: ByteArray? = null
 
 		fun markExpectedIfReady(entryName: String, data: ByteArray) {
@@ -212,15 +214,17 @@ internal object EpubReader {
 					val name = normalizeZipPath(entry.name)
 					val lower = name.lowercase(Locale.ROOT)
 					when {
-						lower.endsWith(".epub") && entries.isEmpty() -> {
+						lower.endsWith(".epub") && nestedEpubBytes == null -> {
+							// Only kept: whether this is a wrapper is decided below, once the archive is classified
 							nestedEpubBytes = readEntryCapped(zis, MAX_NESTED_EPUB_BYTES)
-							if (nestedEpubBytes != null) {
-								break
-							}
 						}
 						isTextOrMetadataEntry(lower) -> {
 							val data = readEntryCapped(zis, MAX_ENTRY_BYTES)
 							if (data != null) {
+								textBytesStored += data.size
+								if (textBytesStored > MAX_TOTAL_TEXT_BYTES) {
+									throw ParseException("EPUB text content is too large", sourceUrl)
+								}
 								entries[name] = data
 								entriesLower[lower] = name
 								expectedTextEntries?.remove(lower)
@@ -351,7 +355,10 @@ internal object EpubReader {
 			}
 		}
 
-		val spinePaths = opfDoc.select("spine > itemref[idref]").mapNotNull { ref ->
+		val spineRefs = opfDoc.select("spine > itemref[idref]")
+		// Non-linear items (cover, notes) are not part of the reading order unless nothing else is
+		val linearRefs = spineRefs.filter { !it.attr("linear").equals("no", ignoreCase = true) }
+		val spinePaths = linearRefs.ifEmpty { spineRefs }.mapNotNull { ref ->
 			val idref = ref.attr("idref").trim()
 			val media = manifestMedia[idref].orEmpty()
 			if (media.isNotEmpty() && !media.contains("html") && !media.contains("xml")) {

@@ -233,10 +233,8 @@ internal open class GenzToons(context: MangaLoaderContext) :
 		val chapters = getChapters(slug)
 
 		return manga.copy(
-			id = generateUid(path),
 			title = title,
 			altTitles = setOfNotNull(altTitle?.takeUnless { it.equals(title, ignoreCase = true) }),
-			url = path,
 			publicUrl = publicUrl,
 			coverUrl = cover ?: manga.coverUrl,
 			largeCoverUrl = cover ?: manga.largeCoverUrl,

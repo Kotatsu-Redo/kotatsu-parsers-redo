@@ -241,7 +241,10 @@ internal class NovelArchiveParser(context: MangaLoaderContext) :
 			val novels = json.optJSONArray("novels") ?: return emptyList()
 			novels.mapJSONNotNull { it.toManga() }
 		} catch (e: Exception) {
-			if (page == 1 && filter.query.isNullOrBlank() && filter.tags.isEmpty() && filter.tagsExclude.isEmpty()) {
+			if (e is kotlinx.coroutines.CancellationException) throw e
+			if (page == 1 && filter.query.isNullOrBlank() && filter.tags.isEmpty() && filter.tagsExclude.isEmpty() &&
+				filter.states.isEmpty()
+			) {
 				val homeDoc = webClient.httpGet("https://$domain/").parseHtml()
 				val homeNovels = parseHomeNovels(homeDoc)
 				if (homeNovels.isNotEmpty()) {
@@ -285,13 +288,14 @@ internal class NovelArchiveParser(context: MangaLoaderContext) :
 		return cards.mapNotNull { card ->
 			val link = card.selectFirst("a[href*=/novel?id=]") ?: return@mapNotNull null
 			val id = extractNovelId(link.attr("href")) ?: return@mapNotNull null
-			if (!seen.add(id)) return@mapNotNull null
+			if (id in seen) return@mapNotNull null
 
 			val relUrl = "/novel?id=$id"
 			val img = card.selectFirst("img.book-cover, img")
 			val title = card.selectFirst("h3, h4")?.textOrNull()
 				?: img?.attr("alt")?.trim()?.nullIfEmpty()
 				?: return@mapNotNull null
+			seen.add(id)
 			val cover = img?.src()?.takeUnless { it.startsWith("data:") || it.contains("picsum.photos") }
 				?: "https://$domain/api/novels/$id/cover?w=640&q=72&format=webp"
 			val author = card.select("p").firstNotNullOfOrNull { p ->
@@ -332,7 +336,7 @@ internal class NovelArchiveParser(context: MangaLoaderContext) :
 		for (a in links) {
 			val href = a.attr("href").trim()
 			val id = extractNovelId(href) ?: continue
-			if (!seen.add(id)) continue
+			if (id in seen) continue
 			val relUrl = "/novel?id=$id"
 			val container = a.parent()?.takeIf {
 				it.select("a[href^=/novel?id=]").mapNotNull { el -> extractNovelId(el.attr("href")) }.distinct().size == 1
@@ -343,6 +347,7 @@ internal class NovelArchiveParser(context: MangaLoaderContext) :
 				?: continue
 			val cover = (a.selectFirst("img")?.src() ?: container.selectFirst("img")?.src())
 				?: "https://$domain/api/novels/$id/cover?w=640&q=72&format=webp"
+			seen.add(id)
 			results.add(
 				Manga(
 					id = generateUid(relUrl),

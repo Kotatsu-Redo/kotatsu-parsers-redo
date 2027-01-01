@@ -61,7 +61,7 @@ internal class MadaraDex(context: MangaLoaderContext) :
 	private val secureRandom = SecureRandom()
 	private val grants = LruCache<String, Grant>(8)
 	private val grantLock = Mutex()
-	private var lastFailure: Failure? = null
+	private val failures = LruCache<String, Failure>(8)
 	private val availableTags = suspendLazy(initializer = ::fetchAvailableTags)
 
 	init {
@@ -238,10 +238,10 @@ internal class MadaraDex(context: MangaLoaderContext) :
 				authors = authors,
 				state = parseStatus(statusAttr),
 				source = source,
-				contentRating = if (card.attr("data-nsfw") == "true" || isNsfwSource) {
-					ContentRating.ADULT
-				} else {
-					ContentRating.SAFE
+				contentRating = when (card.attr("data-nsfw")) {
+					"true" -> ContentRating.ADULT
+					"false" -> ContentRating.SAFE
+					else -> if (isNsfwSource) ContentRating.ADULT else ContentRating.SAFE
 				},
 			)
 		}
@@ -270,9 +270,10 @@ internal class MadaraDex(context: MangaLoaderContext) :
 			?: manga.url
 		val title = doc.selectFirst("#mdxr-series-title")?.textOrNull() ?: manga.title
 		val coverUrl = doc.selectFirst(".mdxr-series-cover img")?.src() ?: manga.coverUrl
-		val description = doc.selectFirst("#mdxr-summary-text")?.html()
+		val description = doc.selectFirst("#mdxr-summary-text")?.html() ?: manga.description
 		val authors = doc.select("[data-detail-field='author'] a, [data-detail-field='artist'] a")
 			.mapNotNullToSet { it.textOrNull() }
+			.ifEmpty { manga.authors }
 		val statusAttr = doc.selectFirst("[data-detail-field='status'] [data-series-status]")
 			?.attrOrNull("data-series-status")
 			?: doc.selectFirst("[data-detail-field='status']")?.textOrNull()
@@ -296,7 +297,7 @@ internal class MadaraDex(context: MangaLoaderContext) :
 
 		return manga.copy(
 			title = title,
-			url = href,
+			url = manga.url,
 			publicUrl = href.toAbsoluteUrl(domain),
 			coverUrl = coverUrl,
 			rating = rating,
@@ -306,7 +307,8 @@ internal class MadaraDex(context: MangaLoaderContext) :
 			tags = tags,
 			state = parseStatus(statusAttr),
 			chapters = chapters,
-			contentRating = ContentRating.ADULT,
+			contentRating = manga.contentRating
+				?: if (isNsfwSource) ContentRating.ADULT else ContentRating.SAFE,
 		)
 	}
 
@@ -405,23 +407,22 @@ internal class MadaraDex(context: MangaLoaderContext) :
 		.toString()
 
 	private suspend fun authorize(doc: Document, chapterUrl: String): Int = grantLock.withLock {
-		authorizeLocked(doc, chapterUrl).pages.size
+		authorizeLocked(doc, chapterUrl).also { failures.remove(chapterUrl) }.pages.size
 	}
 
 	private suspend fun getGrant(chapterUrl: String, rejected: Grant? = null): Grant = grantLock.withLock {
 		grants[chapterUrl]?.takeIf { it !== rejected && !it.expired }?.let { return it }
 
 		// A failed/cancelled check fails the chapter's other pages briefly instead of asking again for each
-		lastFailure?.takeIf { it.chapterUrl == chapterUrl && it.at.elapsedNow() < FAILURE_COOLDOWN }
-			?.let { throw it.error }
+		failures[chapterUrl]?.takeIf { it.at.elapsedNow() < FAILURE_COOLDOWN }?.let { throw it.error }
 
 		try {
 			val doc = loadChapterDocument(chapterUrl)
-			authorizeLocked(doc, chapterUrl)
+			authorizeLocked(doc, chapterUrl).also { failures.remove(chapterUrl) }
 		} catch (e: CancellationException) {
 			throw e
 		} catch (e: Exception) {
-			lastFailure = Failure(chapterUrl, TimeSource.Monotonic.markNow(), e)
+			failures.put(chapterUrl, Failure(chapterUrl, TimeSource.Monotonic.markNow(), e))
 			throw e
 		}
 	}
@@ -439,6 +440,10 @@ internal class MadaraDex(context: MangaLoaderContext) :
 		val origin = "${chapterHttpUrl.scheme}://${chapterHttpUrl.host}"
 		val refreshUrl = chapterHttpUrl.resolve(refreshPath)
 			?: "https://$domain$DEFAULT_REFRESH_PATH".toHttpUrl()
+		// The claim and the reader key are posted here: never to another origin
+		if (refreshUrl.scheme != "https" || refreshUrl.host != chapterHttpUrl.host) {
+			throw ParseException("Unexpected chapter refresh URL", chapterUrl)
+		}
 		val publicKey = base64UrlEncode(keys.public.encoded)
 
 		suspend fun access(step: String, vararg fields: Pair<String, String>): JSONObject {
@@ -662,6 +667,10 @@ internal class MadaraDex(context: MangaLoaderContext) :
 			?: throw IOException("Page index $index out of bounds (${pages.size})")
 		val imageUrl = "https://$domain".toHttpUrl().resolve(path)
 			?: throw IOException("Invalid image path: $path")
+		// The grant and its proofs are sent with the image requests: only to the parser's own host
+		if (imageUrl.scheme != "https" || imageUrl.host != domain) {
+			throw IOException("Unexpected image host: ${imageUrl.host}")
+		}
 
 		val revision = cipherRevision
 		val revisionProof = cipherRevisionProof
@@ -725,8 +734,19 @@ internal class MadaraDex(context: MangaLoaderContext) :
 			.build()
 
 		val encryptedDeferred = async { context.httpClient.newCall(encryptedRequest).await() }
-		val keyResponse = context.httpClient.newCall(keyRequest).await()
-		val encryptedResponse = encryptedDeferred.await()
+		val keyResponse = try {
+			context.httpClient.newCall(keyRequest).await()
+		} catch (e: Throwable) {
+			encryptedDeferred.cancel()
+			runCatching { encryptedDeferred.await().close() }
+			throw e
+		}
+		val encryptedResponse = try {
+			encryptedDeferred.await()
+		} catch (e: Throwable) {
+			keyResponse.close()
+			throw e
+		}
 
 		val failed = listOf(keyResponse, encryptedResponse).firstOrNull { !it.isSuccessful }
 		if (failed != null) {
@@ -737,7 +757,12 @@ internal class MadaraDex(context: MangaLoaderContext) :
 			throw IOException("Failed to fetch encrypted image (HTTP $code)")
 		}
 
-		val rawKey = keyResponse.use { Base64.getDecoder().decode(it.body.string().trim()) }
+		val rawKey = try {
+			keyResponse.use { Base64.getDecoder().decode(it.body.string().trim()) }
+		} catch (e: Throwable) {
+			encryptedResponse.close()
+			throw e
+		}
 		if (rawKey.size != 32) {
 			encryptedResponse.close()
 			throw IOException("Unexpected cipher key length: ${rawKey.size}")
@@ -810,7 +835,11 @@ internal class MadaraDex(context: MangaLoaderContext) :
 		val response = runCatchingCancellable { context.httpClient.newCall(request).await() }
 			.getOrElse { return null }
 		return response.use { res ->
-			if (!res.isSuccessful) return@use null
+			if (!res.isSuccessful) {
+				// Only a block page is worth a browser check: an ordinary HTTP error is just an error
+				if (res.code != 403 && res.code != 503) throw IOException("Failed to load chapter (HTTP ${res.code})")
+				return@use null
+			}
 			runCatchingCancellable { res.parseHtml() }.getOrNull()
 		}
 	}

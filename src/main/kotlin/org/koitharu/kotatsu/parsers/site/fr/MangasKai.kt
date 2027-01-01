@@ -265,6 +265,9 @@ internal class MangasKai(context: MangaLoaderContext) :
 			val row = rows.optJSONArray(i) ?: continue
 			// Format positionnel : [id, titre, slug, couverture (petite), couverture (grande), type, [genres], ...]
 			val slug = row.optString(2).takeUnless { it.isEmpty() } ?: continue
+			val type = types?.optString(row.optInt(5, -1))
+			// Webnovels have no pages to read here
+			if (type.equals("webnovel", ignoreCase = true)) continue
 			val genreIdx = row.optJSONArray(6)
 			entries.add(
 				Entry(
@@ -272,14 +275,15 @@ internal class MangasKai(context: MangaLoaderContext) :
 					title = row.optString(1),
 					slug = slug,
 					cover = row.optString(3),
-					type = types?.optString(row.optInt(5, -1)),
+					type = type,
 					genreIndexes = buildSet {
 						if (genreIdx != null) for (k in 0 until genreIdx.length()) add(genreIdx.optInt(k))
 					},
 					views = row.optLong(8),
 					rating = row.optDouble(9, 0.0).toFloat(),
 					updated = row.optLong(12),
-					author = row.optString(13).takeUnless { it.isBlank() || it == "null" },
+					// Column 13 holds the alternative titles, not the author
+					author = null,
 				),
 			)
 		}

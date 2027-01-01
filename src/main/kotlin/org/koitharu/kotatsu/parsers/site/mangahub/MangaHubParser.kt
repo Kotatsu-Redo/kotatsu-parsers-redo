@@ -308,10 +308,13 @@ internal abstract class MangaHubParser(
 				if (parsed.has("i")) {
 					val prefix = parsed.optString("p").trim().trimStart('/')
 					val arr = parsed.optJSONArray("i") ?: return emptyList()
-					List(arr.length()) { idx -> "$prefix${arr.optString(idx).trim().trimStart('/')}" }
-						.filter { it.isNotBlank() }
+					List(arr.length()) { idx -> arr.optString(idx).trim().trimStart('/') }
+						.filter { it.isNotEmpty() }
+						.map { "$prefix$it" }
 				} else {
-					val keys = parsed.keys().asSequence().toList()
+					val keys = parsed.keys().asSequence()
+						.sortedWith(compareBy<String> { it.toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it })
+						.toList()
 					keys.mapNotNull { key -> parsed.optString(key).trim().nullIfEmpty() }
 				}
 			}
@@ -534,7 +537,7 @@ internal abstract class MangaHubParser(
 		val API_COOKIE_REGEX = Regex("mhub_access=([^;]+)")
 		val SPACE_REGEX = Regex("\\s+")
 		val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
-		val API_ERROR_REGEX = Regex("""rate\s*limit|api\s*key\s*(?:invalid)?|encryption(?:\s*error)?""", RegexOption.IGNORE_CASE)
+		val API_ERROR_REGEX = Regex("""rate\s*limit|api\s*key\s*(?:invalid)?|encryption(?:\s*error)?|mhub_access""", RegexOption.IGNORE_CASE)
 
 		val GENRES_QUERY = """
 			{

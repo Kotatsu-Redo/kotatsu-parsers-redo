@@ -250,7 +250,7 @@ internal class ChikariNovelsParser(context: MangaLoaderContext) :
 
 	private fun JSONObject.toChapter(slug: String): MangaChapter? {
 		val number = getDoubleOrDefault("number", -1.0)
-		if (number < 0.0) return null
+		if (!number.isFinite() || number < 0.0) return null
 		val numberString = number.toPlainString()
 		val url = "/api/novels/$slug/chapters/$numberString/read"
 		val title = getStringOrNull("title")?.trim()?.removeSuffix("\ufeff")?.nullIfEmpty()
@@ -281,12 +281,13 @@ internal class ChikariNovelsParser(context: MangaLoaderContext) :
 	private fun Double.toPlainString(): String = BigDecimal.valueOf(this).stripTrailingZeros().toPlainString()
 
 	private fun parseIsoDate(value: String?): Long {
-		val raw = value?.trim()?.nullIfEmpty() ?: return 0L
-		val stripped = raw.substringBefore('.').substringBefore('+').removeSuffix("Z")
-		val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
-			timeZone = TimeZone.getTimeZone("UTC")
+		// The offset (Z or +02:00) counts; a time without one is UTC; the fraction of a second is dropped
+		val raw = value?.trim()?.nullIfEmpty()?.replaceFirst(Regex("""\.\d+"""), "") ?: return 0L
+		for (pattern in arrayOf("yyyy-MM-dd'T'HH:mm:ssXXX", "yyyy-MM-dd'T'HH:mm:ss")) {
+			val format = SimpleDateFormat(pattern, Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+			runCatching { format.parse(raw)?.time }.getOrNull()?.let { return it }
 		}
-		return runCatching { format.parse(stripped)?.time ?: 0L }.getOrDefault(0L)
+		return 0L
 	}
 
 	private fun SortOrder.toApiSort(): String = when (this) {

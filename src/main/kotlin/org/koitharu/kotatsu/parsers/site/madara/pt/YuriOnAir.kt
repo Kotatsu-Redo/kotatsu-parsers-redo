@@ -18,7 +18,7 @@ internal class YURIONAIR(context: MangaLoaderContext) :
 	override fun intercept(chain: Interceptor.Chain): Response {
 		val request = chain.request()
 		val url = request.url
-		if (!url.host.endsWith("staticflickr.com")) {
+		if (url.host != "staticflickr.com" && !url.host.endsWith(".staticflickr.com")) {
 			return chain.proceed(request)
 		}
 		// Flickr serves "_o" downsized; "_6k" returns the largest version it holds

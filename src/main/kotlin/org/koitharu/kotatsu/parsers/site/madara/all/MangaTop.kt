@@ -30,7 +30,7 @@ internal class MangaTop(context: MangaLoaderContext) :
 		val keySet = HashSet<String>(list.size)
 		return list.mapNotNullToSet { li ->
 			val a = li.selectFirst("a") ?: return@mapNotNullToSet null
-			val href = a.attr("href").removeSuffix('/').substringAfterLast('/')
+			val href = a.attr("href").substringBefore('?').substringBefore('#').removeSuffix('/').substringAfterLast('/')
 			val isGenre = a.attr("href").contains("/comic-genre/") || a.attr("href").contains("/manhua-genre/")
 			if (!isGenre || href.isEmpty() || !keySet.add(href)) {
 				return@mapNotNullToSet null

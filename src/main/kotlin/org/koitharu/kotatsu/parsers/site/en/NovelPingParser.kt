@@ -23,12 +23,14 @@ import org.koitharu.kotatsu.parsers.model.SortOrder
 import org.koitharu.kotatsu.parsers.util.LinkResolver
 import org.koitharu.kotatsu.parsers.util.attrAsAbsoluteUrlOrNull
 import org.koitharu.kotatsu.parsers.util.attrAsRelativeUrl
+import org.koitharu.kotatsu.parsers.util.attrAsRelativeUrlOrNull
 import org.koitharu.kotatsu.parsers.util.generateUid
 import org.koitharu.kotatsu.parsers.util.htmlPageUrl
 import org.koitharu.kotatsu.parsers.util.mapChapters
 import org.koitharu.kotatsu.parsers.util.nullIfEmpty
 import org.koitharu.kotatsu.parsers.util.oneOrThrowIfMany
 import org.koitharu.kotatsu.parsers.util.parseHtml
+import org.koitharu.kotatsu.parsers.util.runCatchingCancellable
 import org.koitharu.kotatsu.parsers.util.selectFirstOrThrow
 import org.koitharu.kotatsu.parsers.util.src
 import org.koitharu.kotatsu.parsers.util.textOrNull
@@ -127,11 +129,11 @@ internal class NovelPingParser(context: MangaLoaderContext) :
 		val seen = HashSet<String>(rows.size)
 		return rows.mapNotNull { row ->
 			val link = row.selectFirst("h3.novel-title a[href]") ?: return@mapNotNull null
-			val relUrl = link.attrAsRelativeUrl("href")
+			val relUrl = link.attrAsRelativeUrlOrNull("href") ?: return@mapNotNull null
+			val title = link.attr("title").nullIfEmpty() ?: link.text().trim().nullIfEmpty() ?: return@mapNotNull null
 			if (!seen.add(relUrl)) {
 				return@mapNotNull null
 			}
-			val title = link.attr("title").nullIfEmpty() ?: link.text().trim().nullIfEmpty() ?: return@mapNotNull null
 			val cover = row.selectFirst("img.cover")?.src()
 				?: row.selectFirst("img")?.src()
 			val author = row.selectFirst("span.author")?.text()?.trim()?.nullIfEmpty()
@@ -241,7 +243,7 @@ internal class NovelPingParser(context: MangaLoaderContext) :
 		val ajaxUrl = "https://$domain/ajax/chapter-archive".toHttpUrl().newBuilder()
 			.addQueryParameter("novelId", novelId)
 			.build()
-		val chapterDoc = runCatching {
+		val chapterDoc = runCatchingCancellable {
 			webClient.httpGet(ajaxUrl).parseHtml()
 		}.getOrElse { detailsDoc }
 
@@ -249,7 +251,7 @@ internal class NovelPingParser(context: MangaLoaderContext) :
 			.ifEmpty { detailsDoc.select("li[data-chapter-item] a[href], ul.list-chapter li a[href]") }
 
 		val seen = HashSet<String>(links.size)
-		val uniqueLinks = links.filter { seen.add(it.attrAsRelativeUrl("href")) }
+		val uniqueLinks = links.filter { a -> a.attrAsRelativeUrlOrNull("href")?.let(seen::add) == true }
 
 		return uniqueLinks.mapChapters { index, a ->
 			val relUrl = a.attrAsRelativeUrl("href")

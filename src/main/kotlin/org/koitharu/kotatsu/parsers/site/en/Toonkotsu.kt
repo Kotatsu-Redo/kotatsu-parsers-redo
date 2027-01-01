@@ -163,16 +163,15 @@ internal class Toonkotsu(context: MangaLoaderContext) :
 		}
 		addList("origin", origins)
 
-		addList(
-			"rating",
-			filter.contentRating.flatMap {
-				when (it) {
-					ContentRating.SAFE -> listOf("safe")
-					ContentRating.SUGGESTIVE -> listOf("suggestive")
-					ContentRating.ADULT -> listOf("erotica", "pornographic")
-				}
-			},
-		)
+		// Without a rating the lists also have the 18+ titles: keep them out unless asked for or a tag is chosen
+		val ratings = filter.contentRating.flatMap {
+			when (it) {
+				ContentRating.SAFE -> listOf("safe")
+				ContentRating.SUGGESTIVE -> listOf("suggestive")
+				ContentRating.ADULT -> listOf("erotica", "pornographic")
+			}
+		}
+		addList("rating", ratings.ifEmpty { if (filter.tags.isEmpty()) listOf("safe", "suggestive") else emptyList() })
 
 		if (filter.year != YEAR_UNKNOWN) {
 			addQueryParameter("year", filter.year.toString())
@@ -317,8 +316,7 @@ internal class Toonkotsu(context: MangaLoaderContext) :
 				.firstOrNull { value -> value is Number || value is String && value.isNotBlank() }
 			list += MangaChapter(
 				id = generateUid("/read/$prefix$key"),
-				title = name?.let { if (numberText.isEmpty()) it else "Chapter $numberText: $it" }
-					?: label.takeUnless { it.isEmpty() },
+				title = name,
 				number = numberText.toFloatOrNull() ?: 0f,
 				volume = 0,
 				url = "/read/$prefix$key",
